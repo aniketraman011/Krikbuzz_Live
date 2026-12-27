@@ -26,6 +26,24 @@ import type {
 } from './types';
 
 const MATCH_ID = 'demo';
+const LAST_SEQ_KEY = `kb_last_seq_${MATCH_ID}`;
+
+function readStoredLastSeq(): number {
+  try {
+    const val = Number.parseInt(localStorage.getItem(LAST_SEQ_KEY) || '0', 10);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStoredLastSeq(seq: number): void {
+  try {
+    localStorage.setItem(LAST_SEQ_KEY, String(seq));
+  } catch {
+    // ignore storage quota / privacy mode
+  }
+}
 
 export default function App() {
   const [match, setMatch] = useState<MatchState | null>(null);
@@ -34,8 +52,10 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
+  const [isOffline, setIsOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
   const [activeTab, setActiveTab] = useState<TabId>('commentary');
-  const [serverMode, setServerMode] = useState<'realtime' | 'serverless'>('realtime');
 
   const [token, setToken] = useState<string>(() => localStorage.getItem('kb_token') || '');
   const [user, setUser] = useState<User | null>(() => {
@@ -80,9 +100,10 @@ export default function App() {
 
   const [notifyEnabled, setNotifyEnabled] = useState(false);
 
-  const lastSeqRef = useRef(0);
+  const lastSeqRef = useRef<number>(readStoredLastSeq());
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const forceReconnectRef = useRef<(() => void) | null>(null);
 
   const authHeaders = useMemo<Record<string, string>>(
     () => (token ? { Authorization: `Bearer ${token}` } : {}),
@@ -159,6 +180,7 @@ export default function App() {
     (msg: Ball) => {
       if (msg.seq <= lastSeqRef.current) return;
       lastSeqRef.current = msg.seq;
+      writeStoredLastSeq(msg.seq);
 
       setBalls((prev) => {
         if (prev.some((b) => b.seq === msg.seq)) return prev;
@@ -189,9 +211,24 @@ export default function App() {
         'Notification' in window &&
         Notification.permission === 'granted'
       ) {
-        new Notification('WICKET! Krikbuzz Live', {
-          body: `${msg.dismissedPlayer || msg.batsman} is out (${msg.wicketType})! Score: ${msg.totalRuns}/${msg.totalWickets} (${msg.overs} ov)`,
-        });
+        const title = 'WICKET! Krikbuzz Live';
+        const body = `${msg.dismissedPlayer || msg.batsman} is out (${msg.wicketType})! Score: ${msg.totalRuns}/${msg.totalWickets} (${msg.overs} ov)`;
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.ready
+            .then((reg) =>
+              reg.showNotification(title, {
+                body,
+                icon: '/icon.svg',
+                badge: '/icon.svg',
+                tag: `wicket-${msg.seq}`,
+              })
+            )
+            .catch(() => {
+              new Notification(title, { body });
+            });
+        } else {
+          new Notification(title, { body });
+        }
       }
     },
     [notifyEnabled]
@@ -200,19 +237,11 @@ export default function App() {
   const fetchInitialData = useCallback(async (attempt = 0) => {
     try {
       setLoadError('');
-      const [healthRes, matchRes, lbRes, chatRes] = await Promise.all([
-        fetch(apiUrl('/api/health')).catch(() => null),
+      const [matchRes, lbRes, chatRes] = await Promise.all([
         fetch(apiUrl(`/api/matches/${MATCH_ID}`)),
         fetch(apiUrl(`/api/matches/${MATCH_ID}/leaderboard`)),
         fetch(apiUrl(`/api/matches/${MATCH_ID}/chat`)),
       ]);
-
-      if (healthRes && healthRes.ok) {
-        const healthData = (await healthRes.json()) as { mode?: string };
-        if (healthData.mode === 'serverless') {
-          setServerMode('serverless');
-        }
-      }
 
       if (matchRes.status === 404) {
         throw new Error('Backend API endpoint (/api/matches/demo) not found.');
@@ -241,10 +270,11 @@ export default function App() {
       setStats(matchData.stats || null);
       const initialBalls = ballsData.balls || [];
       setBalls(initialBalls.slice(-60).reverse());
-      if (initialBalls.length > 0) {
-        lastSeqRef.current = initialBalls[initialBalls.length - 1].seq;
-      } else {
-        lastSeqRef.current = lastSeq;
+      const latestSeq =
+        initialBalls.length > 0 ? initialBalls[initialBalls.length - 1].seq : lastSeq;
+      if (latestSeq > lastSeqRef.current) {
+        lastSeqRef.current = latestSeq;
+        writeStoredLastSeq(latestSeq);
       }
       setLeaderboard(lbData.leaderboard || []);
       setChatMessages(chatData.messages || []);
@@ -281,18 +311,47 @@ export default function App() {
     fetchMyPredictions();
   }, [fetchMyPredictions]);
 
-  // WebSocket on persistent Node hosts; seamless 2.5s since=<seq> live sync on Vercel serverless
+  // Track online/offline state for PWA offline scorecard UX
+  useEffect(() => {
+    const onOffline = () => {
+      setIsOffline(true);
+      setWsStatus('reconnecting');
+    };
+    const onOnline = () => {
+      setIsOffline(false);
+      refreshMatchAndStats();
+      fetchLeaderboard();
+      fetchChat();
+      forceReconnectRef.current?.();
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [refreshMatchAndStats, fetchLeaderboard, fetchChat]);
+
+  // Native WebSocket everywhere (including Vercel Fluid Compute), jittered exponential backoff
+  // on ALL close codes (including 1006), persisted since=<lastSeq>, polling only as last-resort fallback.
   useEffect(() => {
     if (loading) return undefined;
 
     let unmounted = false;
     let pollTimer: number | null = null;
+    let attempt = 0;
 
-    function startPolling() {
+    function stopPolling() {
+      if (pollTimer) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function startPollingFallback() {
       if (unmounted || pollTimer) return;
-      setWsStatus('live');
       pollTimer = window.setInterval(async () => {
-        if (unmounted) return;
+        if (unmounted || !navigator.onLine) return;
         try {
           const ballsRes = await fetch(
             apiUrl(`/api/matches/${MATCH_ID}/balls?since=${lastSeqRef.current}`)
@@ -319,27 +378,37 @@ export default function App() {
       }, 2500);
     }
 
-    if (serverMode === 'serverless') {
-      startPolling();
-      return () => {
-        unmounted = true;
-        if (pollTimer) window.clearInterval(pollTimer);
-      };
+    function scheduleReconnect() {
+      if (unmounted) return;
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      const base = Math.min(15_000, 600 * Math.pow(2, Math.min(attempt, 5)));
+      const jitter = 0.75 + Math.random() * 0.5;
+      const delay = Math.round(base * jitter);
+      reconnectTimerRef.current = window.setTimeout(connect, delay);
     }
-
-    let attempt = 0;
 
     function connect() {
       if (unmounted) return;
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+
       const since = lastSeqRef.current;
       const url = buildWsUrl(`/ws?matchId=${MATCH_ID}&since=${since}`);
       setWsStatus(attempt === 0 ? 'connecting' : 'reconnecting');
 
-      const ws = new WebSocket(url);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        attempt += 1;
+        if (attempt >= 4) startPollingFallback();
+        scheduleReconnect();
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
         attempt = 0;
+        stopPolling();
         setWsStatus('live');
       };
 
@@ -354,9 +423,10 @@ export default function App() {
         if (msg.type === 'ball') {
           applyIncomingBall(msg as Ball);
           refreshMatchAndStats();
-        } else if (msg.type === 'ball_commentary') {
+        } else if (msg.type === 'commentary' || msg.type === 'ball_commentary') {
+          const text = msg.text || msg.commentary;
           setBalls((prev) =>
-            prev.map((b) => (b.seq === msg.seq ? { ...b, commentary: msg.commentary } : b))
+            prev.map((b) => (b.seq === msg.seq ? { ...b, commentary: text } : b))
           );
         } else if (msg.type === 'chat') {
           setChatMessages((prev) => {
@@ -389,12 +459,12 @@ export default function App() {
       ws.onclose = () => {
         if (unmounted) return;
         attempt += 1;
-        if (attempt >= 2) {
-          startPolling();
-          return;
-        }
         setWsStatus('reconnecting');
-        reconnectTimerRef.current = window.setTimeout(connect, 1000);
+        if (attempt >= 4) {
+          // Last-resort fallback while continuing periodic WS retries
+          startPollingFallback();
+        }
+        scheduleReconnect();
       };
 
       ws.onerror = () => {
@@ -402,17 +472,26 @@ export default function App() {
       };
     }
 
+    forceReconnectRef.current = () => {
+      attempt = 0;
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        return;
+      }
+      connect();
+    };
+
     connect();
 
     return () => {
       unmounted = true;
+      forceReconnectRef.current = null;
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
-      if (pollTimer) window.clearInterval(pollTimer);
+      stopPolling();
       if (wsRef.current) wsRef.current.close();
     };
   }, [
     loading,
-    serverMode,
     applyIncomingBall,
     fetchLeaderboard,
     fetchMyPredictions,
@@ -640,7 +719,9 @@ export default function App() {
           const bData = (await bRes.json()) as { balls: Ball[] };
           const list = bData.balls || [];
           setBalls(list.slice(-60).reverse());
-          lastSeqRef.current = list.length > 0 ? list[list.length - 1].seq : mData.match.lastSeq;
+          const nextSeq = list.length > 0 ? list[list.length - 1].seq : mData.match.lastSeq;
+          lastSeqRef.current = nextSeq;
+          writeStoredLastSeq(nextSeq);
         }
       }
     } catch {
@@ -687,6 +768,13 @@ export default function App() {
         viewMode={isAdminMode ? 'admin' : 'broadcast'}
         onToggleAdminView={() => setViewMode((m) => (m === 'admin' ? 'broadcast' : 'admin'))}
       />
+
+      {isOffline && (
+        <div className="alert alert-error" role="status" style={{ marginTop: 12 }}>
+          Offline mode — showing cached scorecard (last synced seq #{lastSeqRef.current}). Will
+          catch up automatically when reconnected.
+        </div>
+      )}
 
       {isAdminMode && user ? (
         <AdminDashboard

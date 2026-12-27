@@ -7,8 +7,8 @@ A real-time, mobile-first cricket match centre with AI commentary, over predicti
 
 ## Tech Stack
 
-- **Frontend (`client/`)**: TypeScript, React 18, Vite, Midnight Broadcast dark UI, PWA (`manifest.json` + `sw.js`).
-- **Backend (`server/`, `api/`)**: TypeScript, Node.js, Express, `ws` (native WebSockets), optional `ioredis` pub/sub.
+- **Frontend (`client/`)**: TypeScript, React 18, Vite, Midnight Broadcast dark UI, PWA (`manifest.json` + `sw.js` with `showNotification()` wicket alerts & offline cached-scorecard banner).
+- **Backend (`server/`, `api/`)**: TypeScript, Node.js (`>=22.5.0`), Express, native `ws` WebSockets attached to `http.createServer` (supported natively on **Vercel Fluid Compute** with `maxDuration: 300`), `ioredis` dual-client pub/sub (`rediss://` TLS auto-enabled), distributed sim lock (`SET lock:sim:demo NX PX 2200` + atomic Mongo/SQLite fallback), and Redis sliding-window rate limiter (`ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` + `PEXPIRE`).
 - **Database**: **MongoDB Atlas** (`server/mongo.ts`) with automatic SQLite fallback (`node:sqlite` in `server/sqliteStore.ts`) when `MONGODB_URI` is unset (used for offline/local dev and automated tests).
 - **Auth**: JWT Bearer tokens (`bcryptjs` passwords) + server-verified **Google OAuth 2.0** (`google-auth-library`).
 - **AI**: Optional Gemini, Groq, OpenRouter, or OpenAI API keys with a deterministic, SQLite/Mongo-grounded fallback when no LLM key is set.
@@ -51,8 +51,8 @@ npm start
 
 Open `http://localhost:3001`. For development with HMR, run `npm run dev`.
 
-### 4. Deploy on Vercel (Zero Separate Backend Server)
-The repository includes [`vercel.json`](./vercel.json) and [`api/index.ts`](./api/index.ts). Set **Root Directory** to repository root (`.`), add `MONGODB_URI`, `MONGODB_DB_NAME`, `JWT_SECRET`, and `GOOGLE_CLIENT_ID` under **Vercel → Settings → Environment Variables**, and deploy. Because Vercel Serverless Functions cannot hold persistent WebSockets or infinite timers, `api/index.ts` runs lazy auto-tick ball simulation against MongoDB Atlas and the client automatically switches from `/ws` to `2.5s` `since=<seq>` live sync when `mode === "serverless"`.
+### 4. Deploy on Vercel (Fluid Compute Native WebSockets)
+The repository includes [`vercel.json`](./vercel.json) (`maxDuration: 300`, routing both `/ws` and `/api/(.*)` to `api/index.ts`) and [`api/index.ts`](./api/index.ts) exporting a raw `http.Server` with `ws` attached for Vercel Fluid Compute native WebSockets. Set **Root Directory** to repository root (`.`), add `MONGODB_URI`, `MONGODB_DB_NAME`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`, `GEMINI_API_KEY`, and optionally `REDIS_URL` (e.g. Upstash `rediss://...`) under **Vercel → Settings → Environment Variables**, and deploy. An autonomous distributed-lock ticker emits a `demo` delivery every `2.5s` whenever WebSocket clients are connected (HTTP polling activates only as a last-resort fallback after repeated WS failures).
 
 ## Test Logins
 
@@ -65,7 +65,7 @@ The repository includes [`vercel.json`](./vercel.json) and [`api/index.ts`](./ap
 
 | Endpoint | Auth | Purpose |
 | --- | --- | --- |
-| `GET /api/health` | Public | Returns `{ "status": "ok", "database": "...", "pubsub": "...", "mode": "..." }` |
+| `GET /api/health` | Public | Returns `{ "status": "ok", "database": "...", "pubsub": "...", "aiProvider": "...", "redis": "..." }` |
 | `POST /api/auth/signup` | Public | `{ email, password, name }` → `{ token, user }` (`role` forced to `"fan"`) |
 | `POST /api/auth/login` | Public | `{ email, password }` → `{ token, user }` |
 | `GET /api/auth/config` | Public | Returns `{ googleClientId, googleEnabled }` |
@@ -110,12 +110,15 @@ npm test
 
 # Spawns 50 concurrent WebSocket clients and verifies < 1s ball delivery
 npm run test:load
+
+# Full end-to-end check against a live deployed URL (HTTP contract + 50 WS + 8s reconnect replay)
+npm run test:live -- https://krikbuzzlive-peach.vercel.app
 ```
 
 Latest verified results:
 - `npm run build` — **0 TypeScript errors** (`server/`, `api/index.ts`, `client/`)
-- `npm test` — **10/10 passing** (health, auth & role enforcement, admin-only simulate, legal-ball overs & WS `since=<seq>` replay, prediction locking/dedup/scoring, chat moderation `422` & rate limit `429`, grounded Q&A & refusal, Google OAuth verification, serverless auto-tick, and Admin Control Room CRUD & `401`/`403` guards)
-- `npm run test:load` — **50/50 clients**, `avg=7.80ms`, `max=9ms` (budget `< 1000ms`)
+- `npm test` — **10/10 passing** (health with `aiProvider`/`redis`, auth & role enforcement, admin-only simulate, legal-ball overs & WS `since=<seq>` replay, prediction locking/dedup/scoring, chat moderation `422` & rate limit `429`, grounded Q&A & refusal, Google OAuth verification, distributed tick lock, and Admin Control Room CRUD & `401`/`403` guards)
+- `npm run test:load` — **50/50 clients**, `avg=9.02ms`, `max=10ms` (budget `< 1000ms`)
 
 ## Scaling Across 2 Instances with Redis Pub/Sub (G1)
 

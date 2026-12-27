@@ -25,10 +25,10 @@ import {
 } from './cricket';
 import {
   generateBallCommentary,
-  deterministicCommentary,
   answerMatchQuestion,
   moderateChatMessage,
   generateInningsSummary,
+  getActiveAIProvider,
 } from './ai';
 import type { Bucket, PubSub, Store } from './types';
 
@@ -37,11 +37,12 @@ export interface ServerAppOptions {
   pubsub?: PubSub;
   redisUrl?: string;
   disableAsyncAI?: boolean;
-  serverlessAutoTick?: boolean;
+  enableAutoTicker?: boolean;
   simulatorIntervalMs?: number;
   googleClientId?: string;
   verifyGoogleToken?: VerifyGoogleTokenFn;
   skipStatic?: boolean;
+  noServer?: boolean;
 }
 
 interface WsClient {
@@ -55,11 +56,12 @@ interface WsClient {
 export function createServerApp(options: ServerAppOptions) {
   const store = options.store;
   const pubsub = options.pubsub || createPubSub(options.redisUrl);
-  const serverlessAutoTick = Boolean(options.serverlessAutoTick);
-  const autoTickIntervalMs = Math.max(
-    1500,
-    Number(options.simulatorIntervalMs || process.env.SIMULATOR_INTERVAL_MS || 2500)
+  const enableAutoTicker = Boolean(options.enableAutoTicker);
+  const autoTickIntervalMs = Math.min(
+    3000,
+    Math.max(1500, Number(options.simulatorIntervalMs || process.env.SIMULATOR_INTERVAL_MS || 2500))
   );
+  const LOCK_TTL_MS = 2200;
   const app = express();
 
   app.use(cors());
@@ -76,7 +78,14 @@ export function createServerApp(options: ServerAppOptions) {
   const RATE_LIMIT_MAX = 5;
   const RATE_LIMIT_WINDOW_MS = 10_000;
 
-  function isChatRateLimited(userId: string): boolean {
+  async function isChatRateLimited(userId: string): Promise<boolean> {
+    const redisResult = await pubsub.isRateLimited(
+      `rl:chat:${userId}`,
+      RATE_LIMIT_MAX,
+      RATE_LIMIT_WINDOW_MS
+    );
+    if (redisResult !== null) return redisResult;
+
     const now = Date.now();
     const timestamps = (chatRateMap.get(userId) || []).filter(
       (ts) => now - ts < RATE_LIMIT_WINDOW_MS
@@ -85,7 +94,11 @@ export function createServerApp(options: ServerAppOptions) {
     return timestamps.length >= RATE_LIMIT_MAX;
   }
 
-  function recordChatTimestamp(userId: string): void {
+  async function recordChatTimestamp(userId: string): Promise<void> {
+    if (pubsub.getStatus() === 'connected') {
+      await pubsub.recordRateHit(`rl:chat:${userId}`, RATE_LIMIT_WINDOW_MS);
+      return;
+    }
     const now = Date.now();
     const timestamps = (chatRateMap.get(userId) || []).filter(
       (ts) => now - ts < RATE_LIMIT_WINDOW_MS
@@ -94,34 +107,11 @@ export function createServerApp(options: ServerAppOptions) {
     chatRateMap.set(userId, timestamps);
   }
 
-  async function emitBall(matchId: string, input: DeliveryInput = {}, inlineCommentary = false) {
+  async function emitBall(matchId: string, input: DeliveryInput = {}) {
     const result = await recordDelivery(store, matchId, input);
     const { ball, scoredPredictions, endedInnings, endedCycle, matchState } = result;
 
-    if (inlineCommentary) {
-      // On serverless runtimes (Vercel), background work freezes after HTTP response ends
-      const commentary = options.disableAsyncAI
-        ? deterministicCommentary(ball)
-        : await generateBallCommentary(ball);
-      ball.commentary = commentary;
-      await store.updateBallCommentary(matchId, ball.seq, commentary);
-
-      if (endedInnings && !options.disableAsyncAI) {
-        const stats = await getMatchStats(store, matchId, endedCycle, endedInnings);
-        if (stats) {
-          const summary = await generateInningsSummary(stats, endedInnings);
-          await store.upsertInningsSummary({
-            matchId,
-            cycle: endedCycle,
-            innings: endedInnings,
-            summary,
-            createdAt: Date.now(),
-          });
-        }
-      }
-      return { ball, match: matchState };
-    }
-
+    // 1. Broadcast ball immediately over pub/sub -> WebSocket hub (never blocked by AI)
     pubsub.publish({
       matchId,
       payload: ball as unknown as Record<string, unknown>,
@@ -138,6 +128,7 @@ export function createServerApp(options: ServerAppOptions) {
       });
     }
 
+    // 2. Non-blocking AI commentary & innings summary
     if (!options.disableAsyncAI) {
       setImmediate(async () => {
         try {
@@ -146,9 +137,10 @@ export function createServerApp(options: ServerAppOptions) {
           pubsub.publish({
             matchId,
             payload: {
-              type: 'ball_commentary',
+              type: 'commentary',
               matchId,
               seq: ball.seq,
+              text: commentary,
               commentary,
             },
           });
@@ -188,31 +180,67 @@ export function createServerApp(options: ServerAppOptions) {
     return { ball, match: matchState };
   }
 
-  // Lazy auto-tick simulator for Vercel serverless (no infinite background timers on Vercel)
-  let pendingTick: Promise<void> | null = null;
-  async function maybeAdvanceDemoMatch(matchId: string): Promise<void> {
-    if (!serverlessAutoTick || matchId !== 'demo') return;
-    if (pendingTick) {
-      await pendingTick;
-      return;
+  // Distributed-lock guarded demo tick (Redis SET NX PX, with atomic Mongo/SQLite fallback)
+  let tickInFlight = false;
+  let lastActivityAt = Date.now();
+  let tickerHandle: NodeJS.Timeout | null = null;
+  const server = http.createServer(app);
+  const wss = new WebSocketServer(options.noServer ? { noServer: true } : { server, path: '/ws' });
+  const IDLE_GRACE_MS = 60_000;
+
+  async function tryTickDemoMatch(): Promise<boolean> {
+    if (tickInFlight) return false;
+    tickInFlight = true;
+    try {
+      const demo = await store.getMatch('demo');
+      if (!demo || demo.status !== 'live') return false;
+
+      const now = Date.now();
+      const redisLock = await pubsub.acquireLock('lock:sim:demo', LOCK_TTL_MS);
+      const acquired =
+        redisLock !== null
+          ? redisLock
+          : await store.tryAcquireMatchTickLock('demo', now, LOCK_TTL_MS);
+
+      if (!acquired) return false;
+      await emitBall('demo');
+      return true;
+    } catch (err) {
+      console.error('[Simulator] Distributed tick error:', (err as Error).message);
+      return false;
+    } finally {
+      tickInFlight = false;
     }
-
-    pendingTick = (async () => {
-      try {
-        const match = await store.getMatch('demo');
-        if (!match || match.status !== 'live') return;
-        const elapsed = Date.now() - (match.updatedAt || 0);
-        if (elapsed < autoTickIntervalMs) return;
-        await emitBall('demo', {}, true);
-      } catch (err) {
-        console.error('[Serverless AutoTick] Error:', (err as Error).message);
-      } finally {
-        pendingTick = null;
-      }
-    })();
-
-    await pendingTick;
   }
+
+  function touchTicker(): void {
+    lastActivityAt = Date.now();
+    if (!enableAutoTicker || tickerHandle) return;
+
+    tickerHandle = setInterval(async () => {
+      const hasWsClients = wss.clients.size > 0;
+      const recentlyActive = Date.now() - lastActivityAt < IDLE_GRACE_MS;
+      if (!hasWsClients && !recentlyActive) {
+        if (tickerHandle) {
+          clearInterval(tickerHandle);
+          tickerHandle = null;
+        }
+        return;
+      }
+      await tryTickDemoMatch();
+    }, autoTickIntervalMs);
+
+    if (typeof tickerHandle.unref === 'function') {
+      tickerHandle.unref();
+    }
+  }
+
+  app.use((req, _res, next) => {
+    if (req.path.startsWith('/api/matches') || req.path === '/api/health') {
+      touchTicker();
+    }
+    next();
+  });
 
   // --- REST API ---
 
@@ -221,7 +249,8 @@ export function createServerApp(options: ServerAppOptions) {
       status: 'ok',
       database: store.mode,
       pubsub: pubsub.mode,
-      mode: serverlessAutoTick ? 'serverless' : 'realtime',
+      aiProvider: getActiveAIProvider(),
+      redis: pubsub.getStatus(),
     });
   });
 
@@ -270,7 +299,6 @@ export function createServerApp(options: ServerAppOptions) {
 
   app.get('/api/matches', async (_req, res) => {
     try {
-      await maybeAdvanceDemoMatch('demo');
       const ids = await store.listMatchIds();
       const matches = await Promise.all(ids.map((id) => getMatchState(store, id)));
       res.json({ matches });
@@ -281,7 +309,6 @@ export function createServerApp(options: ServerAppOptions) {
 
   app.get('/api/matches/:id', async (req, res) => {
     try {
-      await maybeAdvanceDemoMatch(req.params.id);
       const state = await getMatchState(store, req.params.id);
       if (!state) {
         res.status(404).json({ error: 'Match not found' });
@@ -297,7 +324,6 @@ export function createServerApp(options: ServerAppOptions) {
 
   app.get('/api/matches/:id/balls', async (req, res) => {
     try {
-      await maybeAdvanceDemoMatch(req.params.id);
       const match = await store.getMatch(req.params.id);
       if (!match) {
         res.status(404).json({ error: 'Match not found' });
@@ -437,7 +463,7 @@ export function createServerApp(options: ServerAppOptions) {
         return;
       }
 
-      if (isChatRateLimited(req.user!.id)) {
+      if (await isChatRateLimited(req.user!.id)) {
         res.status(429).json({ error: 'Rate limit exceeded: max 5 messages per 10 seconds' });
         return;
       }
@@ -448,7 +474,7 @@ export function createServerApp(options: ServerAppOptions) {
         return;
       }
 
-      recordChatTimestamp(req.user!.id);
+      await recordChatTimestamp(req.user!.id);
 
       const message = await store.createChatMessage({
         matchId: match.id,
@@ -502,7 +528,7 @@ export function createServerApp(options: ServerAppOptions) {
     requireAdmin,
     async (req: AuthRequest, res) => {
       try {
-        const result = await emitBall(String(req.params.id), req.body || {}, serverlessAutoTick);
+        const result = await emitBall(String(req.params.id), req.body || {});
         res.status(201).json(result);
       } catch (err) {
         const e = err as Error & { status?: number };
@@ -522,7 +548,8 @@ export function createServerApp(options: ServerAppOptions) {
         matches,
         database: store.mode,
         pubsub: pubsub.mode,
-        mode: serverlessAutoTick ? 'serverless' : 'realtime',
+        aiProvider: getActiveAIProvider(),
+        redis: pubsub.getStatus(),
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -701,7 +728,13 @@ export function createServerApp(options: ServerAppOptions) {
         if (formatted && typeof patch.commentary === 'string') {
           pubsub.publish({
             matchId,
-            payload: { type: 'ball_commentary', matchId, seq, commentary: patch.commentary },
+            payload: {
+              type: 'commentary',
+              matchId,
+              seq,
+              text: patch.commentary,
+              commentary: patch.commentary,
+            },
           });
         }
         res.json({ ball: formatted });
@@ -856,9 +889,7 @@ export function createServerApp(options: ServerAppOptions) {
     }
   }
 
-  // --- HTTP + WebSocket Server ---
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // --- WebSocket Hub (server & wss initialized earlier for auto-ticker access) ---
 
   const rooms = new Map<string, Set<WsClient>>();
 
@@ -906,6 +937,7 @@ export function createServerApp(options: ServerAppOptions) {
 
     const room = getRoom(matchId);
     room.add(client);
+    touchTicker();
 
     ws.on('close', () => {
       client.closed = true;
@@ -950,6 +982,10 @@ export function createServerApp(options: ServerAppOptions) {
   });
 
   async function close(): Promise<void> {
+    if (tickerHandle) {
+      clearInterval(tickerHandle);
+      tickerHandle = null;
+    }
     unsubscribePubSub();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -959,5 +995,5 @@ export function createServerApp(options: ServerAppOptions) {
     }
   }
 
-  return { app, server, wss, store, pubsub, emitBall, close };
+  return { app, server, wss, store, pubsub, emitBall, tryTickDemoMatch, touchTicker, close };
 }

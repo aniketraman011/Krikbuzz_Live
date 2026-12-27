@@ -46,7 +46,7 @@ export default function AdminDashboard({
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [counts, setCounts] = useState<AdminCounts | null>(null);
-  const [dbMeta, setDbMeta] = useState({ database: '', pubsub: '', mode: '' });
+  const [dbMeta, setDbMeta] = useState({ database: '', pubsub: '', aiProvider: '', redis: '' });
   const [matches, setMatches] = useState<MatchState[]>([]);
   const [selectedMatchId, setSelectedMatchId] = useState('demo');
   const [users, setUsers] = useState<User[]>([]);
@@ -101,7 +101,8 @@ export default function AdminDashboard({
         matches: MatchState[];
         database: string;
         pubsub: string;
-        mode: string;
+        aiProvider?: string;
+        redis?: string;
       };
       const usersData = (await usersRes.json()) as { users: User[] };
       const lbData = lbRes.ok ? ((await lbRes.json()) as { leaderboard: LeaderboardEntry[] }) : { leaderboard: [] };
@@ -109,7 +110,12 @@ export default function AdminDashboard({
 
       setCounts(ovData.stats);
       setMatches(ovData.matches || []);
-      setDbMeta({ database: ovData.database, pubsub: ovData.pubsub, mode: ovData.mode });
+      setDbMeta({
+        database: ovData.database,
+        pubsub: ovData.pubsub,
+        aiProvider: ovData.aiProvider || 'fallback',
+        redis: ovData.redis || 'disabled',
+      });
       setUsers(usersData.users || []);
       setLeaderboard(lbData.leaderboard || []);
       setChatMessages(chatData.messages || []);
@@ -373,8 +379,9 @@ export default function AdminDashboard({
           </div>
           <div>
             <div className="admin-eyebrow">
-              CONTROL ROOM · {dbMeta.database.toUpperCase() || 'DB'} ·{' '}
-              {dbMeta.mode.toUpperCase() || 'LIVE'}
+              CONTROL ROOM · {dbMeta.database.toUpperCase() || 'DB'} · AI:{' '}
+              {dbMeta.aiProvider.toUpperCase() || 'FALLBACK'} · REDIS:{' '}
+              {dbMeta.redis.toUpperCase() || 'OFF'}
             </div>
             <h2 className="admin-title">Administrator Dashboard</h2>
           </div>

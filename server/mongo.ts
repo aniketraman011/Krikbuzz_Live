@@ -284,6 +284,24 @@ export async function createMongoStore(
       await matches.updateOne({ id: matchId }, { $set: patch });
     },
 
+    async tryAcquireMatchTickLock(matchId, now, minIntervalMs) {
+      const threshold = now - minIntervalMs;
+      const res = await matches.findOneAndUpdate(
+        {
+          id: matchId,
+          status: 'live',
+          $or: [
+            { lastTickAt: { $exists: false } },
+            { lastTickAt: null as any },
+            { lastTickAt: { $lte: threshold } },
+          ],
+        },
+        { $set: { lastTickAt: now } },
+        { returnDocument: 'after' }
+      );
+      return Boolean(res);
+    },
+
     async deleteMatch(matchId) {
       const res = await matches.deleteOne({ id: matchId });
       if (res.deletedCount > 0) {

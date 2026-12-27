@@ -49,6 +49,7 @@ export interface MatchDoc {
   target: number | null;
   cycle: number;
   updatedAt: number;
+  lastTickAt?: number;
 }
 
 export interface BallDoc {
@@ -209,6 +210,7 @@ export interface Store {
   listMatchIds(): Promise<string[]>;
   createMatch(matchDoc: MatchDoc): Promise<MatchDoc>;
   updateMatch(matchId: string, patch: Partial<MatchDoc>): Promise<void>;
+  tryAcquireMatchTickLock(matchId: string, now: number, minIntervalMs: number): Promise<boolean>;
   deleteMatch(matchId: string): Promise<boolean>;
   getMaxSeq(matchId: string): Promise<number>;
   nextSeq(matchId: string): Promise<number>;
@@ -257,11 +259,18 @@ export interface Store {
 export interface PubSubEvent {
   matchId: string;
   payload: Record<string, unknown>;
+  originInstanceId?: string;
+  eventId?: string;
 }
 
 export interface PubSub {
   mode: 'redis' | 'memory';
+  instanceId: string;
+  getStatus(): 'connected' | 'connecting' | 'disabled';
   publish(event: PubSubEvent): void;
   subscribe(handler: (event: PubSubEvent) => void): () => void;
+  acquireLock(key: string, ttlMs: number): Promise<boolean | null>;
+  isRateLimited(key: string, max: number, windowMs: number): Promise<boolean | null>;
+  recordRateHit(key: string, windowMs: number): Promise<void>;
   close(): Promise<void>;
 }

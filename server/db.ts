@@ -127,6 +127,13 @@ export function createDatabase(
     db.exec("ALTER TABLE users ADD COLUMN provider TEXT NOT NULL DEFAULT 'local';");
   }
 
+  const matchCols = new Set(
+    (db.prepare('PRAGMA table_info(matches)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!matchCols.has('last_tick_at')) {
+    db.exec('ALTER TABLE matches ADD COLUMN last_tick_at INTEGER NOT NULL DEFAULT 0;');
+  }
+
   seedDefaults(db);
   return db;
 }

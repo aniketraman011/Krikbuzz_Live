@@ -295,13 +295,11 @@ describe('Krikbuzz Live Contract & Unit Tests', () => {
     }
   });
 
-  it('Serverless auto-tick mode advances demo match with inline commentary on read', async () => {
+  it('Distributed tick lock prevents double ticks and /api/health reports aiProvider & redis', async () => {
     const sStore = createSqliteStore(':memory:');
-    // Set updatedAt in the past so auto-tick triggers immediately
-    await sStore.updateMatch('demo', { updatedAt: Date.now() - 5000 });
     const sCtx = createServerApp({
       store: sStore,
-      serverlessAutoTick: true,
+      enableAutoTicker: false,
       simulatorIntervalMs: 2000,
       disableAsyncAI: true,
       skipStatic: true,
@@ -310,11 +308,18 @@ describe('Krikbuzz Live Contract & Unit Tests', () => {
     const sBase = `http://127.0.0.1:${sCtx.server.address().port}`;
     try {
       const h = await (await fetch(`${sBase}/api/health`)).json();
-      assert.equal(h.mode, 'serverless');
+      assert.equal(h.status, 'ok');
+      assert.ok(['gemini', 'groq', 'openrouter', 'openai', 'fallback'].includes(h.aiProvider));
+      assert.ok(['connected', 'connecting', 'disabled'].includes(h.redis));
+
+      // First tick acquires lock and emits ball #1; immediate second tick is skipped by lock
+      const t1 = await sCtx.tryTickDemoMatch();
+      const t2 = await sCtx.tryTickDemoMatch();
+      assert.equal(t1, true);
+      assert.equal(t2, false);
 
       const m = await (await fetch(`${sBase}/api/matches/demo`)).json();
       assert.equal(m.match.lastSeq, 1);
-      assert.ok(m.match.latestBall.commentary);
     } finally {
       await sCtx.close();
     }

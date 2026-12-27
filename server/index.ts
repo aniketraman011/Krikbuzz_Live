@@ -33,9 +33,8 @@ async function start(): Promise<void> {
   }
 
   appCtx = createServerApp({ store });
-  const { server, emitBall, pubsub } = appCtx;
+  const { server, tryTickDemoMatch, pubsub } = appCtx;
 
-  let emitting = false;
   let lastSimErrorAt = 0;
 
   server.listen(PORT, () => {
@@ -44,21 +43,14 @@ async function start(): Promise<void> {
     );
 
     simTimer = setInterval(async () => {
-      if (emitting) return;
-      emitting = true;
       try {
-        const demo = await store.getMatch('demo');
-        if (demo && demo.status === 'live') {
-          await emitBall('demo');
-        }
+        await tryTickDemoMatch();
       } catch (err) {
         const now = Date.now();
         if (now - lastSimErrorAt > 15_000) {
           lastSimErrorAt = now;
           console.error('[Simulator] Error emitting ball:', (err as Error).message);
         }
-      } finally {
-        emitting = false;
       }
     }, SIMULATOR_INTERVAL_MS);
   });

@@ -329,7 +329,9 @@ export async function recordDelivery(store: Store, matchId: string, input: Deliv
       ? false
       : input.legalBall !== undefined
         ? Boolean(input.legalBall)
-        : sim.legalBall;
+        : input.extraType === null
+          ? true
+          : sim.legalBall;
 
   const isWicket = input.isWicket !== undefined ? Boolean(input.isWicket) : sim.isWicket;
   const batRuns =

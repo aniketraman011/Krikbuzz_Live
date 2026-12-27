@@ -5,7 +5,22 @@ const ABUSE_PATTERNS: RegExp[] = [
   /\b(kill yourself|kys|die|murder you|rape)\b/i,
 ];
 
-async function callLLM(systemPrompt: string, userPrompt: string, maxTokens = 160): Promise<string | null> {
+export type AIProviderName = 'gemini' | 'groq' | 'openrouter' | 'openai' | 'fallback';
+
+export function getActiveAIProvider(): AIProviderName {
+  if (process.env.GEMINI_API_KEY) return 'gemini';
+  if (process.env.GROQ_API_KEY) return 'groq';
+  if (process.env.OPENROUTER_API_KEY) return 'openrouter';
+  if (process.env.OPENAI_API_KEY) return 'openai';
+  return 'fallback';
+}
+
+async function callLLM(
+  systemPrompt: string,
+  userPrompt: string,
+  maxTokens = 160,
+  temperature = 0.2
+): Promise<string | null> {
   const geminiKey = process.env.GEMINI_API_KEY;
   const groqKey = process.env.GROQ_API_KEY;
   const openrouterKey = process.env.OPENROUTER_API_KEY;
@@ -16,11 +31,12 @@ async function callLLM(systemPrompt: string, userPrompt: string, maxTokens = 160
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 7000);
 
   try {
     if (geminiKey) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(geminiKey)}`;
+      const geminiModel = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -28,7 +44,7 @@ async function callLLM(systemPrompt: string, userPrompt: string, maxTokens = 160
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens },
+          generationConfig: { temperature, maxOutputTokens: maxTokens },
         }),
       });
       if (res.ok) {
@@ -70,7 +86,7 @@ async function callLLM(systemPrompt: string, userPrompt: string, maxTokens = 160
         signal: controller.signal,
         body: JSON.stringify({
           model: openaiLike.model,
-          temperature: 0.2,
+          temperature,
           max_tokens: maxTokens,
           messages: [
             { role: 'system', content: systemPrompt },
@@ -133,7 +149,8 @@ export async function generateBallCommentary(ball: FormattedBall): Promise<strin
   const llm = await callLLM(
     'You are a live cricket commentator. Write ONE concise, exciting line of commentary using ONLY the provided ball JSON. Do not invent any player stats, weather, or extra details.',
     JSON.stringify(ballFact),
-    80
+    80,
+    0.25
   );
 
   return llm || deterministicCommentary(ball);
@@ -204,12 +221,12 @@ export async function answerMatchQuestion(stats: MatchStats | null, question: st
     'You are "Ask the Match", a strictly grounded cricket stats assistant.',
     'Answer ONLY using the exact numbers and facts in MATCH_DATA below.',
     'NEVER invent, guess, or extrapolate any number or fact.',
-    'If the question asks about anything not present in MATCH_DATA (e.g., weather, pitch report, player age, future winner, ticket price, or unrecorded stats), reply exactly: "I cannot answer that from the available match data."',
+    'If the question asks about anything not present in MATCH_DATA (e.g., career stats, weather, pitch report, player age, predictions/future winner, ticket price, or external cricket facts), reply exactly: "I cannot answer that from the available match data."',
     'Keep answers concise (1-2 sentences).',
   ].join(' ');
 
   const userPrompt = `MATCH_DATA:\n${JSON.stringify(stats)}\n\nQUESTION: ${question.trim()}`;
-  const llm = await callLLM(systemPrompt, userPrompt, 150);
+  const llm = await callLLM(systemPrompt, userPrompt, 150, 0);
 
   return llm || deterministicAnswer(stats, question);
 }
@@ -234,7 +251,8 @@ export async function moderateChatMessage(
   const llm = await callLLM(
     'You are a strict chat moderator for a family-friendly cricket match chat. Reply ONLY "ALLOW" or "BLOCK" (if the message contains abuse, hate speech, harassment, slurs, or threats).',
     clean,
-    10
+    10,
+    0
   );
 
   if (llm && llm.toUpperCase().includes('BLOCK')) {

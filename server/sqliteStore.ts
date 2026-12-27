@@ -225,6 +225,7 @@ export function createSqliteStore(dbPath?: string): Store {
         cycle: 'cycle',
         status: 'status',
         updatedAt: 'updated_at',
+        lastTickAt: 'last_tick_at',
       };
       const sets: string[] = [];
       const vals: unknown[] = [];
@@ -237,6 +238,18 @@ export function createSqliteStore(dbPath?: string): Store {
       if (sets.length === 0) return;
       vals.push(matchId);
       db.prepare(`UPDATE matches SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    },
+
+    async tryAcquireMatchTickLock(matchId, now, minIntervalMs) {
+      const threshold = now - minIntervalMs;
+      const res = db
+        .prepare(
+          `UPDATE matches
+           SET last_tick_at = ?
+           WHERE id = ? AND status = 'live' AND COALESCE(last_tick_at, 0) <= ?`
+        )
+        .run(now, matchId, threshold);
+      return Number(res.changes) > 0;
     },
 
     async deleteMatch(matchId) {

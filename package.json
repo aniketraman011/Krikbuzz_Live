@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "Krikbuzz Live: Real-time cricket match centre with AI commentary, predictions, chat, and Q&A (TypeScript + Vercel-ready)",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "npm run build:server && node dist-server/server/index.js",
@@ -12,7 +15,8 @@
     "build": "npm run build:server && npm run build:client",
     "start": "node dist-server/server/index.js",
     "test": "npm run build:server && node --test server/tests/*.test.js",
-    "test:load": "npm run build:server && node server/tests/load-50-clients.js"
+    "test:load": "npm run build:server && node server/tests/load-50-clients.js",
+    "test:live": "node server/tests/live-verify.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
