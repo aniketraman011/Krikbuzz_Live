@@ -2,11 +2,22 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { PubSub, PubSubEvent } from './types';
 
-export function createPubSub(redisUrl: string = process.env.REDIS_URL || ''): PubSub {
+function resolveRedisUrl(explicitUrl?: string): string {
+  return (
+    explicitUrl ||
+    process.env.REDIS_URL ||
+    process.env.KRIKBUZZ_LIVE_REDIS_REDIS_URL ||
+    process.env.KRIKBUZZ_LIVE_REDIS_KV_URL ||
+    process.env.KV_URL ||
+    ''
+  ).trim();
+}
+
+export function createPubSub(redisUrl?: string): PubSub {
   const emitter = new EventEmitter();
   emitter.setMaxListeners(100);
   const instanceId = crypto.randomUUID();
-  const cleanUrl = (redisUrl || '').trim();
+  const cleanUrl = resolveRedisUrl(redisUrl);
 
   if (cleanUrl) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires

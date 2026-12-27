@@ -37,7 +37,8 @@ Environment variables documented in [`.env.example`](./.env.example):
 | `DB_PATH` | No | SQLite file path for local fallback (default `./data/krikbuzz.db`) |
 | `GOOGLE_CLIENT_ID` | No | Google OAuth 2.0 Web Client ID (`.apps.googleusercontent.com`) |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY` | No | Optional LLM provider key; falls back to deterministic grounded logic |
-| `REDIS_URL` | No | Redis URL to fan out WebSocket events across multiple instances (G1) |
+| `GEMINI_MODEL` | No | Gemini model name (default `gemini-3.5-flash-lite`) |
+| `REDIS_URL` | No | Redis URL for pub/sub, distributed tick lock & rate limiter (also auto-detects `KRIKBUZZ_LIVE_REDIS_REDIS_URL`, `KRIKBUZZ_LIVE_REDIS_KV_URL`, and `KV_URL`) |
 | `SIMULATOR_INTERVAL_MS` | No | Ball simulator interval in ms (default `2500`, `<= 3000`) |
 
 ### 3. Install, Build, and Run Locally (Full WebSocket Mode)
@@ -119,6 +120,7 @@ Latest verified results:
 - `npm run build` — **0 TypeScript errors** (`server/`, `api/index.ts`, `client/`)
 - `npm test` — **10/10 passing** (health with `aiProvider`/`redis`, auth & role enforcement, admin-only simulate, legal-ball overs & WS `since=<seq>` replay, prediction locking/dedup/scoring, chat moderation `422` & rate limit `429`, grounded Q&A & refusal, Google OAuth verification, distributed tick lock, and Admin Control Room CRUD & `401`/`403` guards)
 - `npm run test:load` — **50/50 clients**, `avg=9.02ms`, `max=10ms` (budget `< 1000ms`)
+- Live health check (`http://localhost:3001/api/health`) — `{"status":"ok","database":"mongodb","pubsub":"redis","aiProvider":"gemini","redis":"connected"}`
 
 ## Scaling Across 2 Instances with Redis Pub/Sub (G1)
 
@@ -130,10 +132,10 @@ PORT=3002 REDIS_URL=redis://localhost:6379 MONGODB_URI=... node dist-server/serv
 ## AI Usage Log
 
 - **Runtime AI features in the app**:
-  - Per-ball commentary (`server/ai.ts` → `generateBallCommentary`): fed only the single delivery JSON; runs asynchronously after WS broadcast on Node hosts (and inline on Vercel serverless).
-  - Match Q&A (`answerMatchQuestion`): receives only pre-aggregated stats from `getMatchStats` in DB, with strict system instructions and a deterministic refusal fallback when data cannot answer the question.
-  - Chat moderation (`moderateChatMessage`): combines local abuse pattern screening with optional LLM classification; blocks abusive messages with HTTP `422`.
+  - Per-ball commentary (`server/ai.ts` → `generateBallCommentary`): fed only the single delivery JSON; runs asynchronously after WS broadcast on both local Node and Vercel Fluid Compute so live balls are never blocked. Emits `{ type: "commentary", seq, text }`.
+  - Match Q&A (`answerMatchQuestion`): receives only pre-aggregated stats from `getMatchStats` in DB (`temperature: 0`), with strict system instructions and a deterministic refusal fallback when data cannot answer the question.
+  - Chat moderation (`moderateChatMessage`): combines local abuse pattern screening with optional LLM classification (`temperature: 0`); blocks abusive messages with HTTP `422`.
   - Innings summary (`generateInningsSummary`): produces headline + exactly 3 highlights grounded in innings totals.
-  - **Deterministic fallback**: When no LLM API key is set (or an upstream API fails/times out at `5s`), all four features fall back to deterministic, DB-grounded templates and rules so zero stats are invented.
+  - **Deterministic fallback**: When no LLM API key is set (or an upstream API fails/times out at `7s`), all four features fall back to deterministic, DB-grounded templates and rules so zero stats are invented.
 - **AI-assisted development**:
-  - Used an AI coding assistant during implementation for scaffolding, TypeScript migration, UI styling, contract tests, and debugging (Windows SRV DNS workaround for MongoDB Atlas, Google OAuth popup COOP headers, and Vercel monorepo deployment config). All endpoints, tests, builds, and live deployments were verified with automated checks and live probes.
+  - Used an AI coding assistant during implementation for scaffolding, TypeScript migration, UI styling, Admin Control Room, contract tests, live verification script, and debugging (Windows SRV DNS workaround for MongoDB Atlas, Google OAuth popup COOP headers, Vercel Fluid Compute native WebSockets, Upstash `rediss://` pub/sub/locks/rate-limiter). All endpoints, tests, builds, and live deployments were verified with automated checks and live probes.
