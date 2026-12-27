@@ -1,17 +1,46 @@
 # Krikbuzz Live
 
-A real-time, mobile-first cricket match centre with AI commentary, over predictions, live leaderboard, moderated fan chat, and grounded match Q&A.
+A real-time, mobile-first cricket match centre with AI commentary, over predictions, live leaderboard, moderated fan chat, grounded match Q&A, Google OAuth, and offline PWA support.
 
-## Architecture
+- **Live Demo (Vercel)**: https://krikbuzzlive-peach.vercel.app
+- **Architecture & Data Model**: See [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-- **Client (`client/`)**: TypeScript React + Vite mobile-first PWA (`manifest.json`, `sw.js` offline scorecard cache, Wicket Push Notifications, Voice "Ask the Match"). Uses native WebSockets (`/ws`) in realtime mode and automatically falls back to `since=<seq>` polling (`2.5s`) on Vercel serverless.
-- **API & WebSocket Hub (`server/*.ts`, `api/index.ts`)**: Express REST API written in TypeScript + native `ws` WebSocket server at `/ws?matchId=<id>&since=<seq>` for local/Node runs, plus a Vercel Serverless Function entrypoint (`api/index.ts`) with lazy auto-tick simulation backed by MongoDB Atlas.
-- **Always-Live Simulator (`server/index.js`, `server/cricket.js`)**: Emits a delivery for match `demo` every 2.5 seconds (`<= 3s`), looping forever across innings and cycles while keeping `seq` monotonically increasing.
-- **Persistent Storage (`server/mongo.js`, `server/sqliteStore.js`, `server/db.js`)**: **MongoDB / MongoDB Atlas** when `MONGODB_URI` is set in `.env` (with automatic Windows SRV DNS workaround and atomic sequence counters), falling back to built-in `node:sqlite` (WAL mode) for local/offline runs and tests. Stores `users`, `matches`, `balls`, `predictions`, `chat_messages`, and `innings_summaries`.
-- **Pub/Sub Bus (`server/pubsub.js`)**: In-memory `EventEmitter` by default, or **Redis Pub/Sub** (`REDIS_URL`) to scale the WebSocket hub across multiple server instances.
-- **Grounded AI (`server/ai.js`)**: Supports Gemini, Groq, OpenRouter, or OpenAI via env keys, with a deterministic grounded fallback when no API key is configured.
+## Tech Stack
 
-## Quick Start
+- **Frontend (`client/`)**: TypeScript, React 18, Vite, Midnight Broadcast dark UI, PWA (`manifest.json` + `sw.js`).
+- **Backend (`server/`, `api/`)**: TypeScript, Node.js, Express, `ws` (native WebSockets), optional `ioredis` pub/sub.
+- **Database**: **MongoDB Atlas** (`server/mongo.ts`) with automatic SQLite fallback (`node:sqlite` in `server/sqliteStore.ts`) when `MONGODB_URI` is unset (used for offline/local dev and automated tests).
+- **Auth**: JWT Bearer tokens (`bcryptjs` passwords) + server-verified **Google OAuth 2.0** (`google-auth-library`).
+- **AI**: Optional Gemini, Groq, OpenRouter, or OpenAI API keys with a deterministic, SQLite/Mongo-grounded fallback when no LLM key is set.
+
+## Setup
+
+### 1. Prerequisites
+- Node.js `>= 22.5` (tested on `v24.15.0`; required for built-in `node:sqlite` fallback and tests)
+- npm `>= 10`
+
+### 2. Configure Environment
+Copy `.env.example` to `.env`:
+
+```bash
+cp .env.example .env
+```
+
+Environment variables documented in [`.env.example`](./.env.example):
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `PORT` | No | Local HTTP/WS port (default `3001`) |
+| `JWT_SECRET` | Yes (prod) | Signing secret for JWT Bearer tokens |
+| `MONGODB_URI` | Prod / Vercel | MongoDB Atlas connection string (falls back to SQLite locally if unset) |
+| `MONGODB_DB_NAME` | No | MongoDB database name (default `krikbuzz_live`) |
+| `DB_PATH` | No | SQLite file path for local fallback (default `./data/krikbuzz.db`) |
+| `GOOGLE_CLIENT_ID` | No | Google OAuth 2.0 Web Client ID (`.apps.googleusercontent.com`) |
+| `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY` | No | Optional LLM provider key; falls back to deterministic grounded logic |
+| `REDIS_URL` | No | Redis URL to fan out WebSocket events across multiple instances (G1) |
+| `SIMULATOR_INTERVAL_MS` | No | Ball simulator interval in ms (default `2500`, `<= 3000`) |
+
+### 3. Install, Build, and Run Locally (Full WebSocket Mode)
 
 ```bash
 npm install
@@ -20,33 +49,82 @@ npm run build
 npm start
 ```
 
-Open `http://localhost:3001` (or run `npm run dev` for Vite HMR on `:5173` + API on `:3001`).
+Open `http://localhost:3001`. For development with HMR, run `npm run dev`.
 
-### Seeded Admin Account
-- **Email**: `admin@krikbuzz.live`
-- **Password**: `admin123`
+### 4. Deploy on Vercel (Zero Separate Backend Server)
+The repository includes [`vercel.json`](./vercel.json) and [`api/index.ts`](./api/index.ts). Set **Root Directory** to repository root (`.`), add `MONGODB_URI`, `MONGODB_DB_NAME`, `JWT_SECRET`, and `GOOGLE_CLIENT_ID` under **Vercel → Settings → Environment Variables**, and deploy. Because Vercel Serverless Functions cannot hold persistent WebSockets or infinite timers, `api/index.ts` runs lazy auto-tick ball simulation against MongoDB Atlas and the client automatically switches from `/ws` to `2.5s` `since=<seq>` live sync when `mode === "serverless"`.
+
+## Test Logins
+
+| Role | Email | Password | Notes |
+| --- | --- | --- | --- |
+| **Admin** | `admin@krikbuzz.live` | `admin123` | Seeded idempotently; unlocks `POST /api/matches/:id/simulate` and the UI `Sim Ball` button |
+| **Fan** | Sign up in UI or via `POST /api/auth/signup` | Any (`6+` chars) | Public signup and Google Sign-In always enforce `role: "fan"` server-side |
+
+## Required API & WebSocket Contract
+
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `GET /api/health` | Public | Returns `{ "status": "ok", "database": "...", "pubsub": "...", "mode": "..." }` |
+| `POST /api/auth/signup` | Public | `{ email, password, name }` → `{ token, user }` (`role` forced to `"fan"`) |
+| `POST /api/auth/login` | Public | `{ email, password }` → `{ token, user }` |
+| `GET /api/auth/config` | Public | Returns `{ googleClientId, googleEnabled }` |
+| `POST /api/auth/google` | Public | Verifies Google ID token server-side → `{ token, user }` |
+| `GET /api/matches` | Public | Lists matches including always-live `demo` |
+| `GET /api/matches/:id/balls?since=<seq>` | Public | Returns `{ balls: [...] }` for every ball after `seq`, ordered ascending |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Replays missed `{ type: "ball", seq, ... }` in order before live balls (local / Node host) |
+| `POST /api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`); locked on over start, unique per fan/over |
+| `GET /api/matches/:id/leaderboard` | Public | Live fan leaderboard ordered by points, exact hits, predictions |
+| `POST /api/matches/:id/chat` | Bearer | `{ text }`; rate-limited (`5 / 10s` → `429`), AI-moderated (abuse → `422`) |
+| `POST /api/matches/:id/ask` | Public | `{ question }` → `{ answer }` grounded strictly in stored match stats |
+| `POST /api/matches/:id/simulate` | Admin only | Emits a delivery immediately (`401` unauth, `403` fan, `201` admin) |
+
+## Feature Status
+
+| ID | Feature | Status | Details |
+| --- | --- | --- | --- |
+| M1 | Auth and roles | Complete | JWT Bearer auth, bcrypt password hashing, server-enforced `fan`/`admin`, plus Google OAuth |
+| M2 | Live feed & scoreboard | Complete | Monotonic `seq`, legal-ball-only overs, run rate, projected score, batter/bowler stats |
+| M3 | Realtime & replay | Complete | Native `/ws` fan-out (`<10ms` for 50 clients) + buffer-then-replay for `since=<seq>`; polling fallback on Vercel serverless |
+| M4 | Predictions & leaderboard | Complete | `0-5`, `6-10`, `11+` buckets; locked on over start; DB unique constraint; `10`/`3`/`0` scoring; live leaderboard |
+| M5 | Fan chat | Complete | Persistent realtime chat, `5 msg / 10s` sliding-window limit (`429`), moderation (`422`) |
+| M6 | Grounded AI | Complete | Non-blocking per-ball commentary + `Ask the Match` grounded in stored stats with refusal guardrails |
+| M7 | Product quality | Complete | Midnight Broadcast responsive UI (desktop 68/32 + mobile bottom nav), skeletons, empty/error states, ARIA/keyboard basics |
+| G1 | Redis pub/sub scaling | Complete (opt-in) | `server/pubsub.ts` switches to `ioredis` pub/sub when `REDIS_URL` is configured |
+| G2 | AI innings summary | Complete | 3-highlight summary persisted and broadcast when an innings completes |
+| Bonus | Wicket notifications | Complete | Opt-in browser Notifications API trigger on wickets |
+| Bonus | Offline PWA | Complete | `manifest.json` + `sw.js` caching static shell and `res.ok` match responses |
+| Bonus | Voice "Ask the Match" | Complete | Web Speech API (`SpeechRecognition`) voice input inside the Ask AI panel |
 
 ## Running Tests
 
 ```bash
-# Contract & unit tests
+# Compiles TypeScript and runs 9 contract & unit tests
 npm test
 
-# 50-client WebSocket fan-out benchmark (< 1s)
+# Spawns 50 concurrent WebSocket clients and verifies < 1s ball delivery
 npm run test:load
 ```
 
+Latest verified results:
+- `npm run build` — **0 TypeScript errors** (`server/`, `api/index.ts`, `client/`)
+- `npm test` — **9/9 passing** (health, auth & role enforcement, admin-only simulate, legal-ball overs & WS `since=<seq>` replay, prediction locking/dedup/scoring, chat moderation `422` & rate limit `429`, grounded Q&A & refusal, Google OAuth verification, serverless auto-tick)
+- `npm run test:load` — **50/50 clients**, `avg=7.80ms`, `max=9ms` (budget `< 1000ms`)
+
 ## Scaling Across 2 Instances with Redis Pub/Sub (G1)
 
-Start two server instances pointing to the same SQLite DB and Redis:
-
 ```bash
-PORT=3001 REDIS_URL=redis://localhost:6379 node server/index.js
-PORT=3002 REDIS_URL=redis://localhost:6379 node server/index.js
+PORT=3001 REDIS_URL=redis://localhost:6379 MONGODB_URI=... node dist-server/server/index.js
+PORT=3002 REDIS_URL=redis://localhost:6379 MONGODB_URI=... node dist-server/server/index.js
 ```
 
-## Walkthrough Notes
+## AI Usage Log
 
-1. **How a reconnecting fan gets missed balls**: The client tracks `lastSeq` and reconnects to `/ws?matchId=demo&since=<lastSeq>`. The server buffers any live pub/sub events during DB replay, queries `balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC`, sends all missed balls in order, and then flushes buffered live events with `seq > lastReplayedSeq`.
-2. **How we stop the AI from inventing stats**: `POST /api/matches/:id/ask` computes exact verified aggregates (`getMatchStats`) directly from SQLite and passes only those numbers to the LLM with strict refusal instructions (and a deterministic SQLite-backed fallback).
-3. **What breaks first at 100,000 fans**: Single-node SQLite write locks / single-process WebSocket file descriptors and event-loop JSON serialization. At 100k concurrent fans, we would shard/fan-out WebSocket connections across stateless edge WS nodes via Redis/Kafka pub/sub and move persistent writes to Postgres + read-replicas/Redis cache.
+- **Runtime AI features in the app**:
+  - Per-ball commentary (`server/ai.ts` → `generateBallCommentary`): fed only the single delivery JSON; runs asynchronously after WS broadcast on Node hosts (and inline on Vercel serverless).
+  - Match Q&A (`answerMatchQuestion`): receives only pre-aggregated stats from `getMatchStats` in DB, with strict system instructions and a deterministic refusal fallback when data cannot answer the question.
+  - Chat moderation (`moderateChatMessage`): combines local abuse pattern screening with optional LLM classification; blocks abusive messages with HTTP `422`.
+  - Innings summary (`generateInningsSummary`): produces headline + exactly 3 highlights grounded in innings totals.
+  - **Deterministic fallback**: When no LLM API key is set (or an upstream API fails/times out at `5s`), all four features fall back to deterministic, DB-grounded templates and rules so zero stats are invented.
+- **AI-assisted development**:
+  - Used an AI coding assistant during implementation for scaffolding, TypeScript migration, UI styling, contract tests, and debugging (Windows SRV DNS workaround for MongoDB Atlas, Google OAuth popup COOP headers, and Vercel monorepo deployment config). All endpoints, tests, builds, and live deployments were verified with automated checks and live probes.
