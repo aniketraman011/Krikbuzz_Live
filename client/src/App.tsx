@@ -9,6 +9,7 @@ import AskMatchPanel from './components/AskMatchPanel';
 import Sidebar from './components/Sidebar';
 import BottomNav from './components/BottomNav';
 import AuthModal from './components/AuthModal';
+import AdminDashboard from './components/AdminDashboard';
 import { apiUrl, wsUrl as buildWsUrl } from './utils/config';
 import type {
   AuthFormState,
@@ -42,6 +43,14 @@ export default function App() {
       return JSON.parse(localStorage.getItem('kb_user') || 'null') as User | null;
     } catch {
       return null;
+    }
+  });
+  const [viewMode, setViewMode] = useState<'broadcast' | 'admin'>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('kb_user') || 'null') as User | null;
+      return saved?.role === 'admin' ? 'admin' : 'broadcast';
+    } catch {
+      return 'broadcast';
     }
   });
   const [authModal, setAuthModal] = useState(false);
@@ -357,6 +366,14 @@ export default function App() {
         } else if (msg.type === 'prediction_scored') {
           fetchLeaderboard();
           fetchMyPredictions();
+        } else if (msg.type === 'chat_deleted') {
+          setChatMessages((prev) => prev.filter((m) => m.id !== msg.id));
+        } else if (msg.type === 'ball_deleted') {
+          setBalls((prev) => prev.filter((b) => b.seq !== msg.seq));
+          refreshMatchAndStats();
+        } else if (msg.type === 'match_updated' && msg.match) {
+          setMatch(msg.match);
+          refreshMatchAndStats();
         } else if (msg.type === 'innings_summary') {
           setMatch((prev) =>
             prev
@@ -425,6 +442,7 @@ export default function App() {
       localStorage.setItem('kb_user', JSON.stringify(data.user));
       setToken(data.token);
       setUser(data.user);
+      setViewMode(data.user?.role === 'admin' ? 'admin' : 'broadcast');
       setAuthModal(false);
       setAuthForm({ name: '', email: '', password: '' });
     } catch (err) {
@@ -450,6 +468,7 @@ export default function App() {
       localStorage.setItem('kb_user', JSON.stringify(data.user));
       setToken(data.token);
       setUser(data.user);
+      setViewMode(data.user?.role === 'admin' ? 'admin' : 'broadcast');
       setAuthModal(false);
       setAuthForm({ name: '', email: '', password: '' });
     } catch (err) {
@@ -464,6 +483,7 @@ export default function App() {
     localStorage.removeItem('kb_user');
     setToken('');
     setUser(null);
+    setViewMode('broadcast');
     setMyPredictions([]);
   }
 
@@ -608,20 +628,25 @@ export default function App() {
     }
   }
 
-  async function handleAdminSimulate() {
-    if (!token) return;
-    const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}/simulate`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({}),
-    });
-    if (res.ok && serverMode === 'serverless') {
-      const data = await res.json();
-      if (data.ball) applyIncomingBall(data.ball);
-      if (data.match) setMatch(data.match);
-      refreshMatchAndStats();
+  const syncAfterAdminChange = useCallback(async () => {
+    await Promise.all([refreshMatchAndStats(), fetchLeaderboard(), fetchChat()]);
+    try {
+      const mRes = await fetch(apiUrl(`/api/matches/${MATCH_ID}`));
+      if (mRes.ok) {
+        const mData = (await mRes.json()) as { match: MatchState };
+        const since = Math.max(0, (mData.match?.lastSeq || 0) - 60);
+        const bRes = await fetch(apiUrl(`/api/matches/${MATCH_ID}/balls?since=${since}`));
+        if (bRes.ok) {
+          const bData = (await bRes.json()) as { balls: Ball[] };
+          const list = bData.balls || [];
+          setBalls(list.slice(-60).reverse());
+          lastSeqRef.current = list.length > 0 ? list[list.length - 1].seq : mData.match.lastSeq;
+        }
+      }
+    } catch {
+      // ignore
     }
-  }
+  }, [refreshMatchAndStats, fetchLeaderboard, fetchChat]);
 
   if (loading) {
     return (
@@ -648,6 +673,8 @@ export default function App() {
     );
   }
 
+  const isAdminMode = user?.role === 'admin' && Boolean(token) && viewMode === 'admin';
+
   return (
     <div className="app-shell">
       <TopBar
@@ -657,101 +684,113 @@ export default function App() {
         user={user}
         onOpenAuth={() => setAuthModal(true)}
         onLogout={handleLogout}
-        onAdminSimulate={handleAdminSimulate}
+        viewMode={isAdminMode ? 'admin' : 'broadcast'}
+        onToggleAdminView={() => setViewMode((m) => (m === 'admin' ? 'broadcast' : 'admin'))}
       />
 
-      <Scoreboard match={match} stats={stats} />
+      {isAdminMode && user ? (
+        <AdminDashboard
+          token={token}
+          currentUser={user}
+          onExitToFanView={() => setViewMode('broadcast')}
+          onMatchMutated={syncAfterAdminChange}
+        />
+      ) : (
+        <>
+          <Scoreboard match={match} stats={stats} />
 
-      <nav className="desktop-nav" role="tablist" aria-label="Match sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'commentary'}
-          className={`nav-tab ${activeTab === 'commentary' ? 'active' : ''}`}
-          onClick={() => setActiveTab('commentary')}
-        >
-          <Activity size={16} /> Commentary
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'predict'}
-          className={`nav-tab ${activeTab === 'predict' ? 'active' : ''}`}
-          onClick={() => setActiveTab('predict')}
-        >
-          <Trophy size={16} /> Predict &amp; Rank
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'chat'}
-          className={`nav-tab ${activeTab === 'chat' ? 'active' : ''}`}
-          onClick={() => setActiveTab('chat')}
-        >
-          <MessageSquare size={16} /> Fan Chat
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'ask'}
-          className={`nav-tab ${activeTab === 'ask' ? 'active' : ''}`}
-          onClick={() => setActiveTab('ask')}
-        >
-          <Sparkles size={16} /> Ask the Match
-        </button>
-      </nav>
+          <nav className="desktop-nav" role="tablist" aria-label="Match sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'commentary'}
+              className={`nav-tab ${activeTab === 'commentary' ? 'active' : ''}`}
+              onClick={() => setActiveTab('commentary')}
+            >
+              <Activity size={16} /> Commentary
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'predict'}
+              className={`nav-tab ${activeTab === 'predict' ? 'active' : ''}`}
+              onClick={() => setActiveTab('predict')}
+            >
+              <Trophy size={16} /> Predict &amp; Rank
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'chat'}
+              className={`nav-tab ${activeTab === 'chat' ? 'active' : ''}`}
+              onClick={() => setActiveTab('chat')}
+            >
+              <MessageSquare size={16} /> Fan Chat
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'ask'}
+              className={`nav-tab ${activeTab === 'ask' ? 'active' : ''}`}
+              onClick={() => setActiveTab('ask')}
+            >
+              <Sparkles size={16} /> Ask the Match
+            </button>
+          </nav>
 
-      <main className="dashboard-grid">
-        <div>
-          {activeTab === 'commentary' && (
-            <CommentaryFeed balls={balls} lastSeq={match?.lastSeq} wsStatus={wsStatus} />
-          )}
+          <main className="dashboard-grid">
+            <div>
+              {activeTab === 'commentary' && (
+                <CommentaryFeed balls={balls} lastSeq={match?.lastSeq} wsStatus={wsStatus} />
+              )}
 
-          {activeTab === 'predict' && (
-            <PredictionsPanel
-              match={match}
-              user={user}
-              selectedBucket={selectedBucket}
-              onSelectBucket={setSelectedBucket}
-              onSubmit={handlePredict}
-              myPredictions={myPredictions}
-              feedback={predFeedback}
-              submitting={predSubmitting}
-            />
-          )}
+              {activeTab === 'predict' && (
+                <PredictionsPanel
+                  match={match}
+                  user={user}
+                  selectedBucket={selectedBucket}
+                  onSelectBucket={setSelectedBucket}
+                  onSubmit={handlePredict}
+                  myPredictions={myPredictions}
+                  feedback={predFeedback}
+                  submitting={predSubmitting}
+                />
+              )}
 
-          {activeTab === 'chat' && (
-            <FanChat
-              messages={chatMessages}
-              user={user}
-              chatText={chatText}
-              onChangeText={setChatText}
-              onSend={handleChatSend}
-              sending={chatSending}
-              error={chatError}
-              remainingQuota={remainingChatQuota}
-              wsStatus={wsStatus}
-            />
-          )}
+              {activeTab === 'chat' && (
+                <FanChat
+                  messages={chatMessages}
+                  user={user}
+                  chatText={chatText}
+                  onChangeText={setChatText}
+                  onSend={handleChatSend}
+                  sending={chatSending}
+                  error={chatError}
+                  remainingQuota={remainingChatQuota}
+                  wsStatus={wsStatus}
+                />
+              )}
 
-          {activeTab === 'ask' && (
-            <AskMatchPanel
-              question={askQuestion}
-              onChangeQuestion={setAskQuestion}
-              onSubmit={handleAskSubmit}
-              onVoiceAsk={handleVoiceAsk}
-              listening={listening}
-              loading={askLoading}
-              answer={askAnswer}
-              error={askError}
-            />
-          )}
-        </div>
+              {activeTab === 'ask' && (
+                <AskMatchPanel
+                  question={askQuestion}
+                  onChangeQuestion={setAskQuestion}
+                  onSubmit={handleAskSubmit}
+                  onVoiceAsk={handleVoiceAsk}
+                  listening={listening}
+                  loading={askLoading}
+                  answer={askAnswer}
+                  error={askError}
+                />
+              )}
+            </div>
 
-        <Sidebar leaderboard={leaderboard} stats={stats} />
-      </main>
+            <Sidebar leaderboard={leaderboard} stats={stats} />
+          </main>
 
-      <BottomNav activeTab={activeTab} onChange={setActiveTab} />
+          <BottomNav activeTab={activeTab} onChange={setActiveTab} />
+        </>
+      )}
 
       <AuthModal
         open={authModal}

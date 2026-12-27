@@ -200,7 +200,7 @@ export function createServerApp(options: ServerAppOptions) {
     pendingTick = (async () => {
       try {
         const match = await store.getMatch('demo');
-        if (!match) return;
+        if (!match || match.status !== 'live') return;
         const elapsed = Date.now() - (match.updatedAt || 0);
         if (elapsed < autoTickIntervalMs) return;
         await emitBall('demo', {}, true);
@@ -510,6 +510,340 @@ export function createServerApp(options: ServerAppOptions) {
       }
     }
   );
+
+  // --- ADMIN API (all require valid admin Bearer token) ---
+
+  app.get('/api/admin/overview', authenticateToken, requireAdmin, async (_req, res) => {
+    try {
+      const [stats, ids] = await Promise.all([store.countEntities(), store.listMatchIds()]);
+      const matches = (await Promise.all(ids.map((id) => getMatchState(store, id)))).filter(Boolean);
+      res.json({
+        stats,
+        matches,
+        database: store.mode,
+        pubsub: pubsub.mode,
+        mode: serverlessAutoTick ? 'serverless' : 'realtime',
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/matches', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+      const rawId = typeof req.body?.id === 'string' ? req.body.id.trim().toLowerCase() : '';
+      const id = rawId.replace(/[^a-z0-9-_]/g, '');
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const teamA = typeof req.body?.teamA === 'string' ? req.body.teamA.trim() : '';
+      const teamB = typeof req.body?.teamB === 'string' ? req.body.teamB.trim() : '';
+      const teamAShort =
+        (typeof req.body?.teamAShort === 'string' && req.body.teamAShort.trim().toUpperCase()) ||
+        teamA.slice(0, 3).toUpperCase();
+      const teamBShort =
+        (typeof req.body?.teamBShort === 'string' && req.body.teamBShort.trim().toUpperCase()) ||
+        teamB.slice(0, 3).toUpperCase();
+      const oversLimit = Math.min(50, Math.max(1, Number(req.body?.oversLimit) || 20));
+
+      if (!id || id.length < 2) {
+        res.status(400).json({ error: 'Match ID must be at least 2 characters (a-z, 0-9, -, _)' });
+        return;
+      }
+      if (!teamA || !teamB) {
+        res.status(400).json({ error: 'Both Team A and Team B are required' });
+        return;
+      }
+
+      const matchDoc = await store.createMatch({
+        id,
+        title: title || `${teamA} vs ${teamB} · T${oversLimit} Live`,
+        teamA,
+        teamB,
+        teamAShort,
+        teamBShort,
+        oversLimit,
+        status: 'live',
+        currentInnings: 1,
+        battingTeam: teamA,
+        bowlingTeam: teamB,
+        target: null,
+        cycle: 1,
+        updatedAt: Date.now(),
+      });
+
+      const matchState = await getMatchState(store, matchDoc.id);
+      res.status(201).json({ match: matchState });
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      if (e.code === 'DUPLICATE') {
+        res.status(409).json({ error: 'Match ID already exists' });
+        return;
+      }
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.patch('/api/admin/matches/:id', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+      const matchId = String(req.params.id);
+      const existing = await store.getMatch(matchId);
+      if (!existing) {
+        res.status(404).json({ error: 'Match not found' });
+        return;
+      }
+
+      const patch: Record<string, unknown> = { updatedAt: Date.now() };
+      if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+        patch.title = req.body.title.trim();
+      }
+      if (['live', 'paused', 'completed'].includes(req.body?.status)) {
+        patch.status = req.body.status;
+      }
+      if (req.body?.oversLimit !== undefined) {
+        const overs = Number(req.body.oversLimit);
+        if (Number.isInteger(overs) && overs >= 1 && overs <= 50) {
+          patch.oversLimit = overs;
+        }
+      }
+      if (typeof req.body?.battingTeam === 'string' && req.body.battingTeam.trim()) {
+        patch.battingTeam = req.body.battingTeam.trim();
+      }
+      if (typeof req.body?.bowlingTeam === 'string' && req.body.bowlingTeam.trim()) {
+        patch.bowlingTeam = req.body.bowlingTeam.trim();
+      }
+      if ([1, 2].includes(Number(req.body?.currentInnings))) {
+        patch.currentInnings = Number(req.body.currentInnings);
+      }
+      if (req.body?.target === null || Number.isInteger(Number(req.body?.target))) {
+        patch.target = req.body.target === null ? null : Number(req.body.target);
+      }
+
+      await store.updateMatch(matchId, patch);
+      const match = await getMatchState(store, matchId);
+      pubsub.publish({ matchId, payload: { type: 'match_updated', matchId, match } });
+      res.json({ match });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/matches/:id/reset', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+      const matchId = String(req.params.id);
+      const existing = await store.getMatch(matchId);
+      if (!existing) {
+        res.status(404).json({ error: 'Match not found' });
+        return;
+      }
+      // Increment cycle so seq stays strictly increasing for reconnecting clients
+      await store.updateMatch(matchId, {
+        cycle: existing.cycle + 1,
+        currentInnings: 1,
+        battingTeam: existing.teamA,
+        bowlingTeam: existing.teamB,
+        target: null,
+        status: 'live',
+        updatedAt: Date.now(),
+      });
+      const match = await getMatchState(store, matchId);
+      pubsub.publish({ matchId, payload: { type: 'match_updated', matchId, match } });
+      res.json({ match });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/admin/matches/:id', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+      const matchId = String(req.params.id);
+      if (matchId === 'demo') {
+        res.status(400).json({
+          error: 'The default "demo" match cannot be deleted. Pause or reset it instead.',
+        });
+        return;
+      }
+      const deleted = await store.deleteMatch(matchId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Match not found' });
+        return;
+      }
+      res.json({ deleted: true, matchId });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.patch(
+    '/api/admin/matches/:id/balls/:seq',
+    authenticateToken,
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const matchId = String(req.params.id);
+        const seq = Number.parseInt(String(req.params.seq), 10);
+        if (!Number.isInteger(seq) || seq < 1) {
+          res.status(400).json({ error: 'Invalid ball seq' });
+          return;
+        }
+        const patch: Record<string, unknown> = {};
+        if (typeof req.body?.commentary === 'string') {
+          patch.commentary = req.body.commentary.trim();
+        }
+        if (req.body?.runs !== undefined) patch.runs = Number(req.body.runs);
+        if (req.body?.batRuns !== undefined) patch.batRuns = Number(req.body.batRuns);
+        if (req.body?.isWicket !== undefined) patch.isWicket = Boolean(req.body.isWicket);
+
+        const updated = await store.updateBall(matchId, seq, patch);
+        if (!updated) {
+          res.status(404).json({ error: 'Ball not found' });
+          return;
+        }
+        const formatted = formatBallRow(updated);
+        if (formatted && typeof patch.commentary === 'string') {
+          pubsub.publish({
+            matchId,
+            payload: { type: 'ball_commentary', matchId, seq, commentary: patch.commentary },
+          });
+        }
+        res.json({ ball: formatted });
+      } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/admin/matches/:id/balls/:seq',
+    authenticateToken,
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const matchId = String(req.params.id);
+        const seq = Number.parseInt(String(req.params.seq), 10);
+        const deleted = await store.deleteBall(matchId, seq);
+        if (!deleted) {
+          res.status(404).json({ error: 'Ball not found' });
+          return;
+        }
+        const match = await getMatchState(store, matchId);
+        pubsub.publish({ matchId, payload: { type: 'ball_deleted', matchId, seq } });
+        res.json({ deleted: true, seq, match });
+      } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.get('/api/admin/users', authenticateToken, requireAdmin, async (_req, res) => {
+    try {
+      const users = await store.listUsers();
+      res.json({ users });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.patch('/api/admin/users/:id', authenticateToken, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const targetId = String(req.params.id);
+      const target = await store.findUserById(targetId);
+      if (!target) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+
+      const patch: Record<string, unknown> = {};
+      if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+        patch.name = req.body.name.trim();
+      }
+      if (req.body?.role === 'fan' || req.body?.role === 'admin') {
+        if (targetId === req.user!.id && req.body.role !== 'admin') {
+          res.status(400).json({ error: 'You cannot remove your own admin role' });
+          return;
+        }
+        patch.role = req.body.role;
+      }
+
+      const updated = await store.updateUser(targetId, patch);
+      if (!updated) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+      res.json({
+        user: {
+          id: updated.id,
+          email: updated.email,
+          name: updated.name,
+          role: updated.role,
+          avatar: updated.avatar || null,
+          provider: updated.provider || 'local',
+          createdAt: updated.createdAt,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/admin/users/:id', authenticateToken, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const targetId = String(req.params.id);
+      if (targetId === req.user!.id) {
+        res.status(400).json({ error: 'You cannot delete your own admin account' });
+        return;
+      }
+      const deleted = await store.deleteUser(targetId);
+      if (!deleted) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+      res.json({ deleted: true, userId: targetId });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete(
+    '/api/admin/matches/:id/predictions',
+    authenticateToken,
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const matchId = String(req.params.id);
+        const userId =
+          typeof req.query.userId === 'string' && req.query.userId.trim()
+            ? req.query.userId.trim()
+            : undefined;
+        const removed = await store.clearPredictions(matchId, userId);
+        pubsub.publish({ matchId, payload: { type: 'prediction_scored', matchId } });
+        res.json({ deleted: true, removed });
+      } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.delete('/api/admin/chat/:id', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+      const msgId = Number.parseInt(String(req.params.id), 10);
+      if (!Number.isInteger(msgId) || msgId < 1) {
+        res.status(400).json({ error: 'Invalid chat message ID' });
+        return;
+      }
+      const matchId =
+        typeof req.query.matchId === 'string' && req.query.matchId.trim()
+          ? req.query.matchId.trim()
+          : 'demo';
+      const deleted = await store.deleteChatMessage(msgId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Chat message not found' });
+        return;
+      }
+      pubsub.publish({ matchId, payload: { type: 'chat_deleted', matchId, id: msgId } });
+      res.json({ deleted: true, id: msgId });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
 
   // Serve built client when running as a standalone Node server (skipped on Vercel)
   if (!options.skipStatic) {

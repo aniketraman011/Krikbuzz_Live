@@ -10,6 +10,17 @@ export interface User {
   role: UserRole;
   avatar?: string | null;
   provider?: string;
+  createdAt?: number;
+}
+
+export interface AdminCounts {
+  totalMatches: number;
+  totalUsers: number;
+  totalAdmins: number;
+  totalFans: number;
+  totalBalls: number;
+  totalPredictions: number;
+  totalChatMessages: number;
 }
 
 export interface Ball {

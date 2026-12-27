@@ -70,6 +70,25 @@ export function createSqliteStore(dbPath?: string): Store {
       return (row as UserDoc) || null;
     },
 
+    async findUserById(id) {
+      const row = db
+        .prepare(
+          `SELECT id, email, password_hash AS passwordHash, name, role, avatar, google_id AS googleId, provider, created_at AS createdAt
+           FROM users WHERE id = ?`
+        )
+        .get(id);
+      return (row as UserDoc) || null;
+    },
+
+    async listUsers() {
+      return db
+        .prepare(
+          `SELECT id, email, name, role, avatar, provider, created_at AS createdAt
+           FROM users ORDER BY created_at DESC`
+        )
+        .all() as any[];
+    },
+
     async createUser(userDoc) {
       try {
         db.prepare(
@@ -100,6 +119,7 @@ export function createSqliteStore(dbPath?: string): Store {
     async updateUser(id, patch) {
       const colMap: Record<string, string> = {
         name: 'name',
+        role: 'role',
         avatar: 'avatar',
         googleId: 'google_id',
         provider: 'provider',
@@ -125,6 +145,32 @@ export function createSqliteStore(dbPath?: string): Store {
       return (row as UserDoc) || null;
     },
 
+    async deleteUser(id) {
+      const res = db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      if (Number(res.changes) > 0) {
+        db.prepare('DELETE FROM predictions WHERE user_id = ?').run(id);
+        db.prepare('DELETE FROM chat_messages WHERE user_id = ?').run(id);
+        return true;
+      }
+      return false;
+    },
+
+    async countEntities() {
+      const c = (sql: string) =>
+        (db.prepare(sql).get() as { cnt: number }).cnt;
+      const totalUsers = c('SELECT COUNT(*) AS cnt FROM users');
+      const totalAdmins = c("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'");
+      return {
+        totalMatches: c('SELECT COUNT(*) AS cnt FROM matches'),
+        totalUsers,
+        totalAdmins,
+        totalFans: Math.max(0, totalUsers - totalAdmins),
+        totalBalls: c('SELECT COUNT(*) AS cnt FROM balls'),
+        totalPredictions: c('SELECT COUNT(*) AS cnt FROM predictions'),
+        totalChatMessages: c('SELECT COUNT(*) AS cnt FROM chat_messages'),
+      };
+    },
+
     async getMatch(matchId) {
       const row = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
       return mapMatchRow(row);
@@ -136,8 +182,42 @@ export function createSqliteStore(dbPath?: string): Store {
       );
     },
 
+    async createMatch(matchDoc) {
+      try {
+        db.prepare(
+          `INSERT INTO matches (id, title, team_a, team_b, team_a_short, team_b_short, overs_limit, status, current_innings, batting_team, bowling_team, target, cycle, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          matchDoc.id,
+          matchDoc.title,
+          matchDoc.teamA,
+          matchDoc.teamB,
+          matchDoc.teamAShort,
+          matchDoc.teamBShort,
+          matchDoc.oversLimit,
+          matchDoc.status,
+          matchDoc.currentInnings,
+          matchDoc.battingTeam,
+          matchDoc.bowlingTeam,
+          matchDoc.target,
+          matchDoc.cycle,
+          matchDoc.updatedAt
+        );
+        return { ...matchDoc };
+      } catch (err) {
+        if (String((err as Error).message).includes('UNIQUE')) {
+          const dup = new Error('Match ID already exists') as Error & { code?: string };
+          dup.code = 'DUPLICATE';
+          throw dup;
+        }
+        throw err;
+      }
+    },
+
     async updateMatch(matchId, patch) {
       const colMap: Record<string, string> = {
+        title: 'title',
+        oversLimit: 'overs_limit',
         currentInnings: 'current_innings',
         battingTeam: 'batting_team',
         bowlingTeam: 'bowling_team',
@@ -157,6 +237,18 @@ export function createSqliteStore(dbPath?: string): Store {
       if (sets.length === 0) return;
       vals.push(matchId);
       db.prepare(`UPDATE matches SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    },
+
+    async deleteMatch(matchId) {
+      const res = db.prepare('DELETE FROM matches WHERE id = ?').run(matchId);
+      if (Number(res.changes) > 0) {
+        db.prepare('DELETE FROM balls WHERE match_id = ?').run(matchId);
+        db.prepare('DELETE FROM predictions WHERE match_id = ?').run(matchId);
+        db.prepare('DELETE FROM chat_messages WHERE match_id = ?').run(matchId);
+        db.prepare('DELETE FROM innings_summaries WHERE match_id = ?').run(matchId);
+        return true;
+      }
+      return false;
     },
 
     async getMaxSeq(matchId) {
@@ -208,6 +300,39 @@ export function createSqliteStore(dbPath?: string): Store {
           ballDoc.createdAt
         );
       return { ...ballDoc, id: Number(res.lastInsertRowid) };
+    },
+
+    async updateBall(matchId, seq, patch) {
+      const colMap: Record<string, string> = {
+        commentary: 'commentary',
+        runs: 'runs',
+        batRuns: 'bat_runs',
+        extraRuns: 'extra_runs',
+        isWicket: 'is_wicket',
+      };
+      const sets: string[] = [];
+      const vals: unknown[] = [];
+      for (const [key, val] of Object.entries(patch)) {
+        if (colMap[key]) {
+          sets.push(`${colMap[key]} = ?`);
+          vals.push(key === 'isWicket' ? (val ? 1 : 0) : val);
+        }
+      }
+      if (sets.length > 0) {
+        vals.push(matchId, seq);
+        db.prepare(`UPDATE balls SET ${sets.join(', ')} WHERE match_id = ? AND seq = ?`).run(...vals);
+      }
+      const row = db
+        .prepare('SELECT * FROM balls WHERE match_id = ? AND seq = ?')
+        .get(matchId, seq);
+      return mapBallRow(row);
+    },
+
+    async deleteBall(matchId, seq) {
+      const res = db
+        .prepare('DELETE FROM balls WHERE match_id = ? AND seq = ?')
+        .run(matchId, seq);
+      return Number(res.changes) > 0;
     },
 
     async getBallsSince(matchId, since) {
@@ -355,6 +480,17 @@ export function createSqliteStore(dbPath?: string): Store {
       db.prepare('UPDATE predictions SET points = ?, scored = 1 WHERE id = ?').run(points, id);
     },
 
+    async clearPredictions(matchId, userId) {
+      if (userId) {
+        const res = db
+          .prepare('DELETE FROM predictions WHERE match_id = ? AND user_id = ?')
+          .run(matchId, userId);
+        return Number(res.changes);
+      }
+      const res = db.prepare('DELETE FROM predictions WHERE match_id = ?').run(matchId);
+      return Number(res.changes);
+    },
+
     async getLeaderboard(matchId) {
       return db
         .prepare(
@@ -402,6 +538,11 @@ export function createSqliteStore(dbPath?: string): Store {
           msgDoc.createdAt
         );
       return { id: Number(res.lastInsertRowid), ...msgDoc };
+    },
+
+    async deleteChatMessage(id) {
+      const res = db.prepare('DELETE FROM chat_messages WHERE id = ?').run(id);
+      return Number(res.changes) > 0;
     },
 
     async upsertInningsSummary({ matchId, cycle, innings, summary, createdAt }) {

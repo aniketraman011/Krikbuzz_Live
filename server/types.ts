@@ -21,6 +21,17 @@ export interface SafeUser {
   role: UserRole;
   avatar: string | null;
   provider: string;
+  createdAt?: number;
+}
+
+export interface AdminCounts {
+  totalMatches: number;
+  totalUsers: number;
+  totalAdmins: number;
+  totalFans: number;
+  totalBalls: number;
+  totalPredictions: number;
+  totalChatMessages: number;
 }
 
 export interface MatchDoc {
@@ -188,14 +199,22 @@ export interface Store {
   dbName?: string;
   close(): Promise<void>;
   findUserByEmail(email: string): Promise<UserDoc | null>;
+  findUserById(id: string): Promise<UserDoc | null>;
+  listUsers(): Promise<SafeUser[]>;
   createUser(userDoc: UserDoc): Promise<UserDoc>;
-  updateUser(id: string, patch: Partial<Pick<UserDoc, 'name' | 'avatar' | 'googleId' | 'provider'>>): Promise<UserDoc | null>;
+  updateUser(id: string, patch: Partial<Pick<UserDoc, 'name' | 'role' | 'avatar' | 'googleId' | 'provider'>>): Promise<UserDoc | null>;
+  deleteUser(id: string): Promise<boolean>;
+  countEntities(): Promise<AdminCounts>;
   getMatch(matchId: string): Promise<MatchDoc | null>;
   listMatchIds(): Promise<string[]>;
+  createMatch(matchDoc: MatchDoc): Promise<MatchDoc>;
   updateMatch(matchId: string, patch: Partial<MatchDoc>): Promise<void>;
+  deleteMatch(matchId: string): Promise<boolean>;
   getMaxSeq(matchId: string): Promise<number>;
   nextSeq(matchId: string): Promise<number>;
   insertBall(ballDoc: BallDoc): Promise<BallDoc>;
+  updateBall(matchId: string, seq: number, patch: Partial<Pick<BallDoc, 'commentary' | 'runs' | 'batRuns' | 'extraRuns' | 'isWicket'>>): Promise<BallDoc | null>;
+  deleteBall(matchId: string, seq: number): Promise<boolean>;
   getBallsSince(matchId: string, since: number): Promise<BallDoc[]>;
   getRecentBalls(matchId: string, cycle: number, innings: number, limit?: number): Promise<BallDoc[]>;
   getInningsBalls(matchId: string, cycle: number, innings: number): Promise<BallDoc[]>;
@@ -220,9 +239,11 @@ export interface Store {
     over: number
   ): Promise<Array<{ id: number; userId: string; bucket: Bucket }>>;
   scorePrediction(id: number, points: number): Promise<void>;
+  clearPredictions(matchId: string, userId?: string): Promise<number>;
   getLeaderboard(matchId: string): Promise<LeaderboardEntry[]>;
   getRecentChatMessages(matchId: string, limit?: number): Promise<ChatMessageDoc[]>;
   createChatMessage(msgDoc: Omit<ChatMessageDoc, 'id'>): Promise<ChatMessageDoc>;
+  deleteChatMessage(id: number): Promise<boolean>;
   upsertInningsSummary(input: {
     matchId: string;
     cycle: number;

@@ -47,7 +47,10 @@ async function start(): Promise<void> {
       if (emitting) return;
       emitting = true;
       try {
-        await emitBall('demo');
+        const demo = await store.getMatch('demo');
+        if (demo && demo.status === 'live') {
+          await emitBall('demo');
+        }
       } catch (err) {
         const now = Date.now();
         if (now - lastSimErrorAt > 15_000) {

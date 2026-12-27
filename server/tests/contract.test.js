@@ -319,4 +319,118 @@ describe('Krikbuzz Live Contract & Unit Tests', () => {
       await sCtx.close();
     }
   });
+
+  it('Admin Dashboard APIs enforce admin role and handle CRUD safely', async () => {
+    // Unauth & fan blocked
+    assert.equal((await fetch(`${baseUrl}/api/admin/overview`)).status, 401);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Authorization: `Bearer ${fanToken}` },
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/admin/users`, {
+        headers: { Authorization: `Bearer ${fanToken}` },
+      })).status,
+      403
+    );
+
+    // Admin overview & users
+    const ov = await (
+      await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json();
+    assert.ok(ov.stats.totalUsers >= 2);
+
+    const usersList = await (
+      await fetch(`${baseUrl}/api/admin/users`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json();
+    const fanUser = usersList.users.find((u) => u.email === 'fan1@example.com');
+    const adminUser = usersList.users.find((u) => u.email === 'admin@krikbuzz.live');
+    assert.ok(fanUser && adminUser);
+    assert.equal(fanUser.passwordHash, undefined);
+
+    // Admin cannot delete self or demote self
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/admin/users/${adminUser.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        })
+      ).status,
+      400
+    );
+
+    // Admin renames & updates fan role
+    const patchUserRes = await fetch(`${baseUrl}/api/admin/users/${fanUser.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ name: 'Virat Updated', role: 'fan' }),
+    });
+    assert.equal(patchUserRes.status, 200);
+    assert.equal((await patchUserRes.json()).user.name, 'Virat Updated');
+
+    // Create, update, reset, and delete a custom match (and protect 'demo')
+    const createM = await fetch(`${baseUrl}/api/admin/matches`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ id: 'ipl-test', teamA: 'CSK', teamB: 'MI', oversLimit: 10 }),
+    });
+    assert.equal(createM.status, 201);
+
+    const pauseM = await fetch(`${baseUrl}/api/admin/matches/ipl-test`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ status: 'paused', title: 'CSK vs MI Qualifier' }),
+    });
+    assert.equal(pauseM.status, 200);
+    assert.equal((await pauseM.json()).match.status, 'paused');
+
+    const delDemo = await fetch(`${baseUrl}/api/admin/matches/demo`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delDemo.status, 400);
+
+    const delM = await fetch(`${baseUrl}/api/admin/matches/ipl-test`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delM.status, 200);
+
+    // Edit & delete ball commentary
+    const editBall = await fetch(`${baseUrl}/api/admin/matches/demo/balls/1`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ commentary: 'Admin corrected line' }),
+    });
+    assert.equal(editBall.status, 200);
+    assert.equal((await editBall.json()).ball.commentary, 'Admin corrected line');
+
+    // Clear leaderboard & delete chat message
+    const chatMsgs = await (await fetch(`${baseUrl}/api/matches/demo/chat`)).json();
+    assert.ok(chatMsgs.messages.length > 0);
+    const delChat = await fetch(`${baseUrl}/api/admin/chat/${chatMsgs.messages[0].id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delChat.status, 200);
+
+    const clearLb = await fetch(`${baseUrl}/api/admin/matches/demo/predictions`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(clearLb.status, 200);
+
+    // Delete fan user
+    const delFan = await fetch(`${baseUrl}/api/admin/users/${fanUser.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delFan.status, 200);
+  });
 });

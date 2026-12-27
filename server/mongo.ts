@@ -173,6 +173,27 @@ export async function createMongoStore(
       return stripId(doc) as UserDoc | null;
     },
 
+    async findUserById(id) {
+      const doc = await users.findOne({ id });
+      return stripId(doc) as UserDoc | null;
+    },
+
+    async listUsers() {
+      const docs = await users
+        .find({}, { projection: { _id: 0, passwordHash: 0, googleId: 0 } })
+        .sort({ createdAt: -1 })
+        .toArray();
+      return docs.map((d) => ({
+        id: d.id,
+        email: d.email,
+        name: d.name,
+        role: d.role,
+        avatar: d.avatar || null,
+        provider: d.provider || 'local',
+        createdAt: d.createdAt,
+      }));
+    },
+
     async createUser(userDoc) {
       try {
         await users.insertOne({ ...userDoc });
@@ -193,6 +214,45 @@ export async function createMongoStore(
       return stripId(doc) as UserDoc | null;
     },
 
+    async deleteUser(id) {
+      const res = await users.deleteOne({ id });
+      if (res.deletedCount > 0) {
+        await Promise.all([
+          predictions.deleteMany({ userId: id }),
+          chatMessages.deleteMany({ userId: id }),
+        ]);
+        return true;
+      }
+      return false;
+    },
+
+    async countEntities() {
+      const [
+        totalMatches,
+        totalUsers,
+        totalAdmins,
+        totalBalls,
+        totalPredictions,
+        totalChatMessages,
+      ] = await Promise.all([
+        matches.countDocuments(),
+        users.countDocuments(),
+        users.countDocuments({ role: 'admin' }),
+        balls.countDocuments(),
+        predictions.countDocuments(),
+        chatMessages.countDocuments(),
+      ]);
+      return {
+        totalMatches,
+        totalUsers,
+        totalAdmins,
+        totalFans: Math.max(0, totalUsers - totalAdmins),
+        totalBalls,
+        totalPredictions,
+        totalChatMessages,
+      };
+    },
+
     async getMatch(matchId) {
       const doc = await matches.findOne({ id: matchId });
       return stripId(doc) as MatchDoc | null;
@@ -206,8 +266,39 @@ export async function createMongoStore(
       return docs.map((d) => d.id);
     },
 
+    async createMatch(matchDoc) {
+      try {
+        await matches.insertOne({ ...matchDoc });
+        return { ...matchDoc };
+      } catch (err) {
+        if ((err as { code?: number }).code === 11000) {
+          const dup = new Error('Match ID already exists') as Error & { code?: string };
+          dup.code = 'DUPLICATE';
+          throw dup;
+        }
+        throw err;
+      }
+    },
+
     async updateMatch(matchId, patch) {
       await matches.updateOne({ id: matchId }, { $set: patch });
+    },
+
+    async deleteMatch(matchId) {
+      const res = await matches.deleteOne({ id: matchId });
+      if (res.deletedCount > 0) {
+        await Promise.all([
+          balls.deleteMany({ matchId }),
+          predictions.deleteMany({ matchId }),
+          chatMessages.deleteMany({ matchId }),
+          inningsSummaries.deleteMany({ matchId }),
+          counters.deleteOne({ _id: `ball:${matchId}` }),
+          counters.deleteOne({ _id: `pred:${matchId}` }),
+          counters.deleteOne({ _id: `chat:${matchId}` }),
+        ]);
+        return true;
+      }
+      return false;
     },
 
     async getMaxSeq(matchId) {
@@ -227,6 +318,17 @@ export async function createMongoStore(
       const doc: BallDoc = { ...ballDoc, id: ballDoc.seq };
       await balls.insertOne({ ...doc });
       return doc;
+    },
+
+    async updateBall(matchId, seq, patch) {
+      await balls.updateOne({ matchId, seq }, { $set: patch });
+      const doc = await balls.findOne({ matchId, seq }, { projection: { _id: 0 } });
+      return doc as BallDoc | null;
+    },
+
+    async deleteBall(matchId, seq) {
+      const res = await balls.deleteOne({ matchId, seq });
+      return res.deletedCount > 0;
     },
 
     async getBallsSince(matchId, since) {
@@ -345,6 +447,13 @@ export async function createMongoStore(
       await predictions.updateOne({ id }, { $set: { points, scored: true } });
     },
 
+    async clearPredictions(matchId, userId) {
+      const filter: Record<string, string> = { matchId };
+      if (userId) filter.userId = userId;
+      const res = await predictions.deleteMany(filter);
+      return res.deletedCount || 0;
+    },
+
     async getLeaderboard(matchId) {
       return predictions
         .aggregate<LeaderboardEntry>([
@@ -405,6 +514,11 @@ export async function createMongoStore(
       const doc: ChatMessageDoc = { id, ...msgDoc };
       await chatMessages.insertOne({ ...doc });
       return doc;
+    },
+
+    async deleteChatMessage(id) {
+      const res = await chatMessages.deleteOne({ id });
+      return res.deletedCount > 0;
     },
 
     async upsertInningsSummary({ matchId, cycle, innings, summary, createdAt }) {

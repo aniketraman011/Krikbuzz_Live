@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bell, BellOff, LogIn, LogOut, Zap } from 'lucide-react';
+import { Bell, BellOff, LogIn, LogOut, Shield, Tv } from 'lucide-react';
 import { getAvatarColor, getInitials } from '../utils/ballFormat';
 import type { User, WsStatus } from '../types';
 
@@ -10,7 +10,8 @@ interface TopBarProps {
   user: User | null;
   onOpenAuth: () => void;
   onLogout: () => void;
-  onAdminSimulate: () => void;
+  viewMode: 'broadcast' | 'admin';
+  onToggleAdminView: () => void;
 }
 
 export default function TopBar({
@@ -20,8 +21,10 @@ export default function TopBar({
   user,
   onOpenAuth,
   onLogout,
-  onAdminSimulate,
+  viewMode,
+  onToggleAdminView,
 }: TopBarProps) {
+  const isAdmin = user?.role === 'admin';
   const statusLabel =
     wsStatus === 'live'
       ? 'LIVE'
@@ -37,8 +40,15 @@ export default function TopBar({
             KB
           </div>
           <div>
-            <h1 className="brand-title">Krikbuzz Live</h1>
-            <div className="brand-sub">Real-time AI Match Centre</div>
+            <h1 className="brand-title">
+              Krikbuzz Live
+              {isAdmin && <span className="admin-role-pill header-admin-pill">ADMIN</span>}
+            </h1>
+            <div className="brand-sub">
+              {isAdmin && viewMode === 'admin'
+                ? 'Admin Control Room'
+                : 'Real-time AI Match Centre'}
+            </div>
           </div>
         </div>
 
@@ -58,10 +68,23 @@ export default function TopBar({
             {notifyEnabled ? <Bell size={16} color="var(--green)" /> : <BellOff size={16} />}
           </button>
 
-          {user?.role === 'admin' && (
-            <button type="button" className="btn btn-primary" onClick={onAdminSimulate}>
-              <Zap size={15} />
-              <span className="hide-mobile">Sim Ball</span>
+          {isAdmin && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={onToggleAdminView}
+            >
+              {viewMode === 'admin' ? (
+                <>
+                  <Tv size={15} />
+                  <span className="hide-mobile">Broadcast</span>
+                </>
+              ) : (
+                <>
+                  <Shield size={15} />
+                  <span className="hide-mobile">Admin Panel</span>
+                </>
+              )}
             </button>
           )}
 
@@ -71,7 +94,7 @@ export default function TopBar({
               className="btn profile-btn"
               onClick={onLogout}
               aria-label={`Sign out ${user.name}`}
-              title={`Signed in as ${user.email} — click to sign out`}
+              title={`Signed in as ${user.email} (${user.role}) — click to sign out`}
             >
               {user.avatar ? (
                 <img
@@ -83,10 +106,10 @@ export default function TopBar({
               ) : (
                 <span
                   className="topbar-avatar topbar-initials"
-                  style={{ background: getAvatarColor(user.name) }}
+                  style={{ background: isAdmin ? 'var(--red)' : getAvatarColor(user.name), color: isAdmin ? '#fff' : '#101114' }}
                   aria-hidden="true"
                 >
-                  {getInitials(user.name)}
+                  {isAdmin ? <Shield size={12} /> : getInitials(user.name)}
                 </span>
               )}
               <span className="hide-mobile">{user.name}</span>

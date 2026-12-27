@@ -58,7 +58,7 @@ The repository includes [`vercel.json`](./vercel.json) and [`api/index.ts`](./ap
 
 | Role | Email | Password | Notes |
 | --- | --- | --- | --- |
-| **Admin** | `admin@krikbuzz.live` | `admin123` | Seeded idempotently; unlocks `POST /api/matches/:id/simulate` and the UI `Sim Ball` button |
+| **Admin** | `admin@krikbuzz.live` | `admin123` | Seeded idempotently; opens the **Admin Control Room** (match/ball CRUD, pause/resume, user management, chat moderation, leaderboard reset) |
 | **Fan** | Sign up in UI or via `POST /api/auth/signup` | Any (`6+` chars) | Public signup and Google Sign-In always enforce `role: "fan"` server-side |
 
 ## Required API & WebSocket Contract
@@ -78,6 +78,12 @@ The repository includes [`vercel.json`](./vercel.json) and [`api/index.ts`](./ap
 | `POST /api/matches/:id/chat` | Bearer | `{ text }`; rate-limited (`5 / 10s` → `429`), AI-moderated (abuse → `422`) |
 | `POST /api/matches/:id/ask` | Public | `{ question }` → `{ answer }` grounded strictly in stored match stats |
 | `POST /api/matches/:id/simulate` | Admin only | Emits a delivery immediately (`401` unauth, `403` fan, `201` admin) |
+| `GET /api/admin/overview` | Admin only | Returns live system counts, matches, DB/mode status |
+| `POST/PATCH/DELETE /api/admin/matches` | Admin only | Create, edit/pause/resume, reset (`/reset`), or delete matches (`demo` protected) |
+| `PATCH/DELETE /api/admin/matches/:id/balls/:seq` | Admin only | Edit ball commentary/runs or delete a delivery |
+| `GET/PATCH/DELETE /api/admin/users` | Admin only | List users (no password hashes), rename, change role (`fan`/`admin`), or delete (self-protected) |
+| `DELETE /api/admin/matches/:id/predictions` | Admin only | Reset match leaderboard (or single fan via `?userId=...`) |
+| `DELETE /api/admin/chat/:id` | Admin only | Delete spam/abusive chat messages and notify connected clients |
 
 ## Feature Status
 
@@ -99,7 +105,7 @@ The repository includes [`vercel.json`](./vercel.json) and [`api/index.ts`](./ap
 ## Running Tests
 
 ```bash
-# Compiles TypeScript and runs 9 contract & unit tests
+# Compiles TypeScript and runs 10 contract & unit tests
 npm test
 
 # Spawns 50 concurrent WebSocket clients and verifies < 1s ball delivery
@@ -108,7 +114,7 @@ npm run test:load
 
 Latest verified results:
 - `npm run build` — **0 TypeScript errors** (`server/`, `api/index.ts`, `client/`)
-- `npm test` — **9/9 passing** (health, auth & role enforcement, admin-only simulate, legal-ball overs & WS `since=<seq>` replay, prediction locking/dedup/scoring, chat moderation `422` & rate limit `429`, grounded Q&A & refusal, Google OAuth verification, serverless auto-tick)
+- `npm test` — **10/10 passing** (health, auth & role enforcement, admin-only simulate, legal-ball overs & WS `since=<seq>` replay, prediction locking/dedup/scoring, chat moderation `422` & rate limit `429`, grounded Q&A & refusal, Google OAuth verification, serverless auto-tick, and Admin Control Room CRUD & `401`/`403` guards)
 - `npm run test:load` — **50/50 clients**, `avg=7.80ms`, `max=9ms` (budget `< 1000ms`)
 
 ## Scaling Across 2 Instances with Redis Pub/Sub (G1)
