@@ -453,14 +453,20 @@ async function recordDelivery(store, matchId, input = {}) {
   };
 }
 
-async function getMatchStats(store, matchId, cycleOverride = null, inningsOverride = null) {
+async function getMatchStats(
+  store,
+  matchId,
+  cycleOverride = null,
+  inningsOverride = null,
+  preloadedState = null
+) {
   const match = await store.getMatch(matchId);
   if (!match) return null;
 
   const cycle = cycleOverride ?? match.cycle;
   const [balls, state] = await Promise.all([
     store.getCycleBalls(matchId, cycle, inningsOverride),
-    getMatchState(store, matchId),
+    preloadedState ? Promise.resolve(preloadedState) : getMatchState(store, matchId),
   ]);
 
   const batters = new Map();

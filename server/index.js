@@ -38,6 +38,7 @@ async function start() {
       `[Krikbuzz Live] Server listening on http://localhost:${PORT} (db: ${store.mode}, pubsub: ${pubsub.mode})`
     );
 
+    let lastSimErrorAt = 0;
     // Always-live demo match simulator: at least one ball every 3 seconds, looping forever
     simTimer = setInterval(async () => {
       if (emitting) return;
@@ -45,7 +46,11 @@ async function start() {
       try {
         await emitBall('demo');
       } catch (err) {
-        console.error('[Simulator] Error emitting ball:', err.message);
+        const now = Date.now();
+        if (now - lastSimErrorAt > 15_000) {
+          lastSimErrorAt = now;
+          console.error('[Simulator] Error emitting ball:', err.message);
+        }
       } finally {
         emitting = false;
       }

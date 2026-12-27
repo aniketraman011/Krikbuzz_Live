@@ -197,10 +197,11 @@ function createServerApp(options = {}) {
     try {
       const state = await getMatchState(store, req.params.id);
       if (!state) return res.status(404).json({ error: 'Match not found' });
-      const stats = await getMatchStats(store, req.params.id);
+      const stats = await getMatchStats(store, req.params.id, null, null, state);
       return res.json({ match: state, stats });
     } catch (err) {
-      return res.status(500).json({ error: err.message });
+      console.error(`[API] GET /api/matches/${req.params.id} failed:`, err.message);
+      return res.status(500).json({ error: 'Database temporarily unavailable. Please retry.' });
     }
   });
 

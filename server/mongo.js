@@ -4,7 +4,13 @@ const bcrypt = require('bcryptjs');
 const { MongoClient } = require('mongodb');
 
 async function connectMongoClient(uri) {
-  const opts = { serverSelectionTimeoutMS: 10_000 };
+  const opts = {
+    serverSelectionTimeoutMS: 12_000,
+    socketTimeoutMS: 20_000,
+    retryReads: true,
+    retryWrites: true,
+    maxPoolSize: 20,
+  };
   try {
     const client = new MongoClient(uri, opts);
     await client.connect();
