@@ -32,14 +32,12 @@ type AdminTab = 'scoring' | 'matches' | 'users' | 'leaderboard' | 'chat';
 interface AdminDashboardProps {
   token: string;
   currentUser: User;
-  onExitToFanView: () => void;
   onMatchMutated: () => void;
 }
 
 export default function AdminDashboard({
   token,
   currentUser,
-  onExitToFanView,
   onMatchMutated,
 }: AdminDashboardProps) {
   const [tab, setTab] = useState<AdminTab>('scoring');
@@ -385,9 +383,6 @@ export default function AdminDashboard({
         <div className="admin-banner-actions">
           <button type="button" className="btn" onClick={loadAll} disabled={loading || busy}>
             <RefreshCw size={14} /> Refresh
-          </button>
-          <button type="button" className="btn btn-primary" onClick={onExitToFanView}>
-            View Live Broadcast
           </button>
         </div>
       </div>

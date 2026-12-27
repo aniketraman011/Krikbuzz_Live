@@ -692,7 +692,6 @@ export default function App() {
         <AdminDashboard
           token={token}
           currentUser={user}
-          onExitToFanView={() => setViewMode('broadcast')}
           onMatchMutated={syncAfterAdminChange}
         />
       ) : (
