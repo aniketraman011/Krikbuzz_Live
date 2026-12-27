@@ -73,7 +73,7 @@ The repository includes [`vercel.json`](./vercel.json) (`maxDuration: 300`, rout
 | `POST /api/auth/google` | Public | Verifies Google ID token server-side → `{ token, user }` |
 | `GET /api/matches` | Public | Lists matches including always-live `demo` |
 | `GET /api/matches/:id/balls?since=<seq>` | Public | Returns `{ balls: [...] }` for every ball after `seq`, ordered ascending |
-| `WS /ws?matchId=<id>&since=<seq>` | Public | Replays missed `{ type: "ball", seq, ... }` in order before live balls (local / Node host) |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Replays missed `{ type: "ball", seq, ... }` in order before live balls (Vercel Fluid Compute & Node host) |
 | `POST /api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`); locked on over start, unique per fan/over |
 | `GET /api/matches/:id/leaderboard` | Public | Live fan leaderboard ordered by points, exact hits, predictions |
 | `POST /api/matches/:id/chat` | Bearer | `{ text }`; rate-limited (`5 / 10s` → `429`), AI-moderated (abuse → `422`) |
@@ -92,14 +92,14 @@ The repository includes [`vercel.json`](./vercel.json) (`maxDuration: 300`, rout
 | --- | --- | --- | --- |
 | M1 | Auth and roles | Complete | JWT Bearer auth, bcrypt password hashing, server-enforced `fan`/`admin`, plus Google OAuth |
 | M2 | Live feed & scoreboard | Complete | Monotonic `seq`, legal-ball-only overs, run rate, projected score, batter/bowler stats |
-| M3 | Realtime & replay | Complete | Native `/ws` fan-out (`<10ms` for 50 clients) + buffer-then-replay for `since=<seq>`; polling fallback on Vercel serverless |
+| M3 | Realtime & replay | Complete | Native `/ws` fan-out (`<10ms` local, `77ms` spread live on Vercel for 50 clients) + buffer-then-replay for `since=<seq>`; last-resort polling fallback |
 | M4 | Predictions & leaderboard | Complete | `0-5`, `6-10`, `11+` buckets; locked on over start; DB unique constraint; `10`/`3`/`0` scoring; live leaderboard |
-| M5 | Fan chat | Complete | Persistent realtime chat, `5 msg / 10s` sliding-window limit (`429`), moderation (`422`) |
+| M5 | Fan chat | Complete | Persistent realtime chat, Redis sliding-window `5 msg / 10s` limit (`429`), AI moderation (`422`) |
 | M6 | Grounded AI | Complete | Non-blocking per-ball commentary + `Ask the Match` grounded in stored stats with refusal guardrails |
 | M7 | Product quality | Complete | Midnight Broadcast responsive UI (desktop 68/32 + mobile bottom nav), skeletons, empty/error states, ARIA/keyboard basics |
-| G1 | Redis pub/sub scaling | Complete (opt-in) | `server/pubsub.ts` switches to `ioredis` pub/sub when `REDIS_URL` is configured |
+| G1 | Redis pub/sub scaling | Complete | `server/pubsub.ts` dual `ioredis` clients (`rediss://` TLS live on Vercel), distributed lock & sliding-window rate limiter |
 | G2 | AI innings summary | Complete | 3-highlight summary persisted and broadcast when an innings completes |
-| Bonus | Wicket notifications | Complete | Opt-in browser Notifications API trigger on wickets |
+| Bonus | Wicket notifications | Complete | `ServiceWorkerRegistration.showNotification()` trigger on wickets (with `Notification()` fallback) |
 | Bonus | Offline PWA | Complete | `manifest.json` + `sw.js` caching static shell and `res.ok` match responses |
 | Bonus | Voice "Ask the Match" | Complete | Web Speech API (`SpeechRecognition`) voice input inside the Ask AI panel |
 
@@ -120,7 +120,8 @@ Latest verified results:
 - `npm run build` — **0 TypeScript errors** (`server/`, `api/index.ts`, `client/`)
 - `npm test` — **10/10 passing** (health with `aiProvider`/`redis`, auth & role enforcement, admin-only simulate, legal-ball overs & WS `since=<seq>` replay, prediction locking/dedup/scoring, chat moderation `422` & rate limit `429`, grounded Q&A & refusal, Google OAuth verification, distributed tick lock, and Admin Control Room CRUD & `401`/`403` guards)
 - `npm run test:load` — **50/50 clients**, `avg=9.02ms`, `max=10ms` (budget `< 1000ms`)
-- Live health check (`http://localhost:3001/api/health`) — `{"status":"ok","database":"mongodb","pubsub":"redis","aiProvider":"gemini","redis":"connected"}`
+- `npm run test:live -- https://krikbuzzlive-peach.vercel.app` — **PASS**: all HTTP contract checks, **50/50 WS fan-out** (`fanOutSpread=77ms`, budget `< 1000ms`), and **10/10 8s reconnect replay** (`>= 4` autonomous balls, `0` gaps, `0` dupes)
+- Live health check (`https://krikbuzzlive-peach.vercel.app/api/health`) — `{"status":"ok","database":"mongodb","pubsub":"redis","aiProvider":"gemini","redis":"connected"}`
 
 ## Scaling Across 2 Instances with Redis Pub/Sub (G1)
 

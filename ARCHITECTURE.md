@@ -5,20 +5,20 @@
 ```mermaid
 flowchart LR
   Client["React + Vite PWA (TypeScript)"]
+  Vercel["Vercel Fluid Compute (api/index.ts)"]
   API["Express REST API (server/app.ts)"]
   WSHub["WebSocket Hub (/ws?matchId&since)"]
-  Vercel["Vercel Serverless Handler (api/index.ts)"]
-  Sim["Ball Simulator (2.5s loop / lazy auto-tick)"]
-  PubSub["Pub/Sub Bus (Memory or Redis via ioredis)"]
+  Sim["Distributed-Lock Simulator (2.5s tick)"]
+  PubSub["Pub/Sub Bus (Redis ioredis / Memory)"]
   Store["Storage Adapter (Store Interface)"]
   Mongo["MongoDB Atlas (Production)"]
   SQLite["SQLite WAL (Local Fallback & Tests)"]
   AI["Grounded AI Layer (server/ai.ts)"]
 
-  Client -->|"REST /api/*"| API
-  Client -->|"WS /ws (Node host)"| WSHub
-  Client -->|"Fallback 2.5s poll (Vercel)"| Vercel
+  Client -->|"REST /api/* & WS /ws"| Vercel
   Vercel --> API
+  Vercel --> WSHub
+  Client -.->|"Last-resort poll fallback"| API
   Sim -->|"recordDelivery()"| Store
   Sim -->|"publish ball"| PubSub
   API --> Store
@@ -45,10 +45,10 @@ sequenceDiagram
   WS->>WS: Append seq=13 to client.buffer
   WS->>DB: getBallsSince("demo", 10) ORDER BY seq ASC
   DB-->>WS: Returns balls seq=11, 12
-  WS-->>C: Send seq=11, then seq=12 (lastReplayedSeq = 12)
-  WS->>WS: Flush buffer skipping any seq <= 12
-  WS-->>C: Send seq=13
-  Note over WS: Set replaying=false; subsequent events stream directly
+  WS-->>C: Send seq=11, then seq=12 (lastSentSeq = 12)
+  WS->>WS: Flush buffer skipping any seq <= lastSentSeq
+  WS-->>C: Send seq=13 (lastSentSeq = 13)
+  Note over WS: Set replaying=false, then stream live events (dedup via lastSentSeq)
 ```
 
 ## 3. Data Model
@@ -73,26 +73,26 @@ Both `server/mongo.ts` (MongoDB Atlas) and `server/sqliteStore.ts` (`node:sqlite
 
 ## 4. AI Guardrails (Preventing Fabricated Stats)
 
-1. **Non-blocking per-ball commentary**: Live ball JSON is published to WebSocket clients *before* commentary generation runs (`setImmediate` on Node hosts). Only the single delivery's verified JSON is passed to the LLM prompt.
-2. **Data-first Q&A (`POST /api/matches/:id/ask`)**: Exact aggregates (top scorers, wicket-takers, strike rates, economies, fours, sixes, extras, over runs) are computed directly from persisted `balls` via `getMatchStats()`. The LLM is instructed to answer **only** from `MATCH_DATA` and reply `"I cannot answer that from the available match data."` when asked about unsupported topics (weather, ticket prices, player ages, future results).
-3. **Deterministic grounded fallback**: When no LLM key is set (or an upstream call fails/times out after 5s), commentary, Q&A, moderation, and innings summaries fall back to deterministic logic backed by the same DB aggregates and explicit refusal messages.
-4. **Chat moderation + rate limit**: Sliding-window per-user rate limit (`5` messages per `10s` → HTTP `429`) runs before moderation; abusive content is blocked with HTTP `422` and does not consume a valid message slot.
+1. **Non-blocking per-ball commentary**: Live ball JSON is published to WebSocket clients *before* commentary generation runs (`setImmediate`). Only the single delivery's verified JSON is passed to the LLM prompt; `{ type: "commentary", seq, text }` is emitted asynchronously once ready.
+2. **Data-first Q&A (`POST /api/matches/:id/ask`)**: Exact aggregates (top scorers, wicket-takers, strike rates, economies, fours, sixes, extras, over runs) are computed directly from persisted `balls` via `getMatchStats()`. The LLM runs at `temperature: 0`, is instructed to answer **only** from `MATCH_DATA`, and replies `"I cannot answer that from the available match data."` when asked about unsupported topics (weather, ticket prices, player ages, future results).
+3. **Deterministic grounded fallback**: When no LLM key is set (or an upstream call fails/times out after 7s), commentary, Q&A, moderation, and innings summaries fall back to deterministic logic backed by the same DB aggregates and explicit refusal messages.
+4. **Chat moderation + rate limit**: Redis sliding-window per-user rate limit (`ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` + `PEXPIRE`, `5` messages per `10s` → HTTP `429`, with in-memory fallback) runs before moderation; abusive content is blocked with HTTP `422` and does not consume a valid message slot.
 
 ## 5. Key Trade-offs & Scaling to 100,000 Fans
 
 | Decision | Trade-off |
 | --- | --- |
-| **Dual MongoDB / SQLite `Store`** | MongoDB Atlas powers cloud persistence and Vercel serverless; SQLite (`node:sqlite`) enables zero-dependency local runs and fast isolated unit/load tests (`:memory:`). |
-| **Vercel Serverless Adapter (`api/index.ts`)** | Allows single-platform Vercel deployment with zero separate backend host. Trade-off: Vercel does not support persistent inbound WebSockets or infinite background timers, so serverless mode uses lazy MongoDB auto-tick simulation + `2.5s` `since=<seq>` polling, while persistent Node hosts run native WebSockets (`/ws`) with `<10ms` fan-out. |
-| **In-process chat rate limiter** | Zero extra infrastructure for single-node deployments. Across multiple instances, the limiter should move to Redis (`INCR` + `EXPIRE` or Lua sliding window). |
+| **Dual MongoDB / SQLite `Store`** | MongoDB Atlas powers cloud persistence and Vercel production; SQLite (`node:sqlite`) enables zero-dependency local runs and fast isolated unit/load tests (`:memory:`). |
+| **Vercel Fluid Compute (`api/index.ts`)** | Exports a raw `http.Server` with `ws` (`noServer: true`, `maxDuration: 300`) so `/ws` and `/api/*` run natively on Vercel with zero separate backend host. Client reconnects automatically on `1006` disconnects with `?since=<lastSeq>` persisted in `localStorage`, keeping HTTP polling only as a last-resort fallback. |
+| **Redis Pub/Sub & Distributed Lock (`server/pubsub.ts`)** | Dual `ioredis` clients (`pub` + `sub`, TLS auto-enabled for `rediss://`) broadcast across instances with pure Redis echo + `eventId` dedup. Demo auto-ticking acquires both Redis `SET lock:sim:demo NX PX 2200` and atomic DB `last_tick_at` conditional update to guarantee zero duplicate ticks even during brief Redis blips. |
 | **Initial ball fetch (`lastSeq - 60`)** | Keeps initial client payload small even after tens of thousands of simulated balls, while preserving `GET /api/matches/:id/balls?since=<seq>` to return every ball after `seq`. |
 
 ### What Breaks First at 100,000 Concurrent Fans?
 1. **Single-process WebSocket fan-out & event loop**: Serializing and sending JSON to 100k sockets on one Node.js process hits CPU, memory, and OS file-descriptor limits.
 2. **Database read/write contention**: Uncached per-ball `getMatchState` / `getMatchStats` queries on every ball fan-out would saturate the primary DB.
-3. **In-memory rate limiting & pub/sub**: Single-instance state cannot enforce global chat limits or broadcast across horizontally scaled nodes.
+3. **Function duration & connection churn**: At 300s max duration on serverless Fluid Compute, synchronized reconnect storms across 100k clients could spike `getBallsSince()` DB reads unless jittered backoff and Redis caching absorb the burst.
 
 **Path to 100,000 fans**:
-- Place stateless **WebSocket edge gateways** behind a load balancer, connected via **Redis Pub/Sub** (already abstracted in `server/pubsub.ts`) or **Kafka** partitioned by `matchId`.
+- Place stateless **WebSocket edge gateways** behind a load balancer, connected via **Redis Pub/Sub** (already wired in `server/pubsub.ts`) or **Kafka** partitioned by `matchId`.
 - Pre-serialize each ball JSON payload once and fan out cached frames; cache live scoreboard snapshots and `last 60 balls` in **Redis**.
-- Move chat rate limiting to Redis and put read-heavy stats/leaderboards on cached materialized views / read replicas.
+- Put read-heavy stats/leaderboards on cached materialized views / read replicas while keeping the distributed Redis sliding-window rate limiter and lock already implemented.

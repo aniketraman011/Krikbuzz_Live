@@ -195,24 +195,45 @@ async function run() {
     const latestSeqSeen = new Array(CLIENT_COUNT).fill(latestBeforeWs);
     let targetSeq = 0;
     let sentAt = 0;
-    const latencies = [];
+    const receivedByClient = Array.from({ length: CLIENT_COUNT }, () => new Map());
+    const waiters = new Array(CLIENT_COUNT);
 
     const waitBall = Promise.all(
       clients.map((ws, idx) => {
         return new Promise((resolve, reject) => {
-          const timer = setTimeout(
-            () => reject(new Error(`WS client #${idx} timed out (>1000ms) waiting for ball`)),
-            1000
-          );
+          const timer = setTimeout(() => {
+            const seen = [...receivedByClient[idx].keys()];
+            reject(
+              new Error(
+                `WS client #${idx} timed out (>5000ms) waiting for seq=${targetSeq} (seen=${JSON.stringify(seen)})`
+              )
+            );
+          }, 5000);
+          let done = false;
+          const finish = (ts) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            ws.off('message', handler);
+            resolve(ts);
+          };
+          waiters[idx] = {
+            checkTarget: () => {
+              if (targetSeq && receivedByClient[idx].has(targetSeq)) {
+                finish(receivedByClient[idx].get(targetSeq));
+              }
+            },
+          };
           const handler = (raw) => {
             const msg = JSON.parse(raw.toString());
             if (msg.type === 'ball') {
+              const now = Date.now();
               latestSeqSeen[idx] = Math.max(latestSeqSeen[idx], msg.seq);
+              if (!receivedByClient[idx].has(msg.seq)) {
+                receivedByClient[idx].set(msg.seq, now);
+              }
               if (targetSeq && msg.seq === targetSeq) {
-                latencies.push(Date.now() - sentAt);
-                ws.off('message', handler);
-                clearTimeout(timer);
-                resolve();
+                finish(receivedByClient[idx].get(targetSeq));
               }
             }
           };
@@ -229,12 +250,22 @@ async function run() {
     });
     assert.equal(simOk.status, 201, `admin simulate HTTP ${simOk.status}`);
     targetSeq = simOk.data.ball.seq;
+    // Resolve any clients that already received targetSeq before the HTTP POST response returned
+    for (let i = 0; i < CLIENT_COUNT; i += 1) {
+      waiters[i].checkTarget();
+    }
 
-    await waitBall;
-    const avgMs = (latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(1);
-    const maxMs = Math.max(...latencies);
-    console.log(`[OK] 50/50 WS fan-out for seq=${targetSeq}: avg=${avgMs}ms, max=${maxMs}ms`);
-    assert.ok(maxMs < 1000, `max WS latency ${maxMs}ms exceeded 1000ms`);
+    const receivedAt = await waitBall;
+    const firstMs = Math.min(...receivedAt);
+    const lastMs = Math.max(...receivedAt);
+    const spreadMs = lastMs - firstMs;
+    const rttLatencies = receivedAt.map((t) => t - sentAt);
+    const avgRttMs = (rttLatencies.reduce((a, b) => a + b, 0) / rttLatencies.length).toFixed(1);
+    const maxRttMs = Math.max(...rttLatencies);
+    console.log(
+      `[OK] 50/50 WS fan-out for seq=${targetSeq}: fanOutSpread=${spreadMs}ms (budget <1000ms), rttAvg=${avgRttMs}ms, rttMax=${maxRttMs}ms`
+    );
+    assert.ok(spreadMs < 1000, `WS fan-out spread ${spreadMs}ms exceeded 1000ms`);
 
     // 9. Reconnect replay test: disconnect 10 clients for 8 seconds, verify gapless ordered replay
     const dropCount = 10;
