@@ -1,5 +1,6 @@
 import React from 'react';
 import { Bell, BellOff, LogIn, LogOut, Zap } from 'lucide-react';
+import { getAvatarColor, getInitials } from '../utils/ballFormat';
 
 export default function TopBar({
   wsStatus,
@@ -54,9 +55,31 @@ export default function TopBar({
           )}
 
           {user ? (
-            <button type="button" className="btn" onClick={onLogout} aria-label={`Sign out ${user.name}`}>
-              <LogOut size={15} />
+            <button
+              type="button"
+              className="btn profile-btn"
+              onClick={onLogout}
+              aria-label={`Sign out ${user.name}`}
+              title={`Signed in as ${user.email} — click to sign out`}
+            >
+              {user.avatar ? (
+                <img
+                  src={user.avatar}
+                  alt=""
+                  className="topbar-avatar"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <span
+                  className="topbar-avatar topbar-initials"
+                  style={{ background: getAvatarColor(user.name) }}
+                  aria-hidden="true"
+                >
+                  {getInitials(user.name)}
+                </span>
+              )}
               <span className="hide-mobile">{user.name}</span>
+              <LogOut size={14} color="var(--text-secondary)" />
             </button>
           ) : (
             <button type="button" className="btn btn-primary" onClick={onOpenAuth}>

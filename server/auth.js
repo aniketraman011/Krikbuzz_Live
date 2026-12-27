@@ -1,13 +1,21 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('node:crypto');
+const { OAuth2Client } = require('google-auth-library');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'krikbuzz-live-dev-secret-change-in-prod';
 const TOKEN_EXPIRY = '7d';
 
 function signToken(user) {
   return jwt.sign(
-    { id: user.id, email: user.email, name: user.name, role: user.role },
+    {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      avatar: user.avatar || null,
+      provider: user.provider || 'local',
+    },
     JWT_SECRET,
     { expiresIn: TOKEN_EXPIRY }
   );
@@ -17,16 +25,18 @@ function verifyToken(token) {
   return jwt.verify(token, JWT_SECRET);
 }
 
-function sanitizeUser(row) {
+function sanitizeUser(doc) {
   return {
-    id: row.id,
-    email: row.email,
-    name: row.name,
-    role: row.role,
+    id: doc.id,
+    email: doc.email,
+    name: doc.name,
+    role: doc.role,
+    avatar: doc.avatar || null,
+    provider: doc.provider || 'local',
   };
 }
 
-function signup(db, { email, password, name }) {
+async function signup(store, { email, password, name }) {
   const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
   const cleanName = typeof name === 'string' ? name.trim() : '';
 
@@ -46,7 +56,7 @@ function signup(db, { email, password, name }) {
     throw err;
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
+  const existing = await store.findUserByEmail(cleanEmail);
   if (existing) {
     const err = new Error('Email is already registered');
     err.status = 409;
@@ -56,17 +66,34 @@ function signup(db, { email, password, name }) {
   const id = crypto.randomUUID();
   const passwordHash = bcrypt.hashSync(password, 8);
   const role = 'fan'; // Always enforce 'fan' on public signup
-  const now = Date.now();
+  const createdAt = Date.now();
 
-  db.prepare(
-    'INSERT INTO users (id, email, password_hash, name, role, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(id, cleanEmail, passwordHash, cleanName, role, now);
+  try {
+    await store.createUser({
+      id,
+      email: cleanEmail,
+      passwordHash,
+      name: cleanName,
+      role,
+      avatar: null,
+      googleId: null,
+      provider: 'local',
+      createdAt,
+    });
+  } catch (err) {
+    if (err.code === 'DUPLICATE') {
+      const dup = new Error('Email is already registered');
+      dup.status = 409;
+      throw dup;
+    }
+    throw err;
+  }
 
-  const user = { id, email: cleanEmail, name: cleanName, role };
+  const user = { id, email: cleanEmail, name: cleanName, role, avatar: null, provider: 'local' };
   return { token: signToken(user), user };
 }
 
-function login(db, { email, password }) {
+async function login(store, { email, password }) {
   const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
   if (!cleanEmail || typeof password !== 'string') {
     const err = new Error('Email and password are required');
@@ -74,17 +101,114 @@ function login(db, { email, password }) {
     throw err;
   }
 
-  const row = db
-    .prepare('SELECT id, email, password_hash, name, role FROM users WHERE email = ?')
-    .get(cleanEmail);
-
-  if (!row || !bcrypt.compareSync(password, row.password_hash)) {
+  const doc = await store.findUserByEmail(cleanEmail);
+  if (!doc) {
     const err = new Error('Invalid email or password');
     err.status = 401;
     throw err;
   }
 
-  const user = sanitizeUser(row);
+  if (typeof doc.passwordHash === 'string' && doc.passwordHash.startsWith('!google:')) {
+    const err = new Error('This account uses Google Sign-In. Please continue with Google.');
+    err.status = 401;
+    throw err;
+  }
+
+  if (!bcrypt.compareSync(password, doc.passwordHash)) {
+    const err = new Error('Invalid email or password');
+    err.status = 401;
+    throw err;
+  }
+
+  const user = sanitizeUser(doc);
+  return { token: signToken(user), user };
+}
+
+async function defaultVerifyGoogleToken(credential, clientId) {
+  const client = new OAuth2Client(clientId);
+  const ticket = await client.verifyIdToken({
+    idToken: credential,
+    audience: clientId,
+  });
+  return ticket.getPayload();
+}
+
+async function loginWithGoogle(store, { credential }, options = {}) {
+  const clientId = (options.googleClientId ?? process.env.GOOGLE_CLIENT_ID ?? '').trim();
+  const verifyFn = options.verifyGoogleToken || defaultVerifyGoogleToken;
+
+  if (!clientId) {
+    const err = new Error(
+      'Google Sign-In is not configured yet. Add GOOGLE_CLIENT_ID to .env and restart the server.'
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  if (typeof credential !== 'string' || !credential.trim()) {
+    const err = new Error('Google ID token credential is required');
+    err.status = 400;
+    throw err;
+  }
+
+  let payload;
+  try {
+    payload = await verifyFn(credential.trim(), clientId);
+  } catch (verifyErr) {
+    console.error('[Google Auth] Token verification failed:', verifyErr.message);
+    const msg = String(verifyErr.message || '');
+    const hint = msg.includes('Wrong recipient')
+      ? 'Google Client ID mismatch between browser and server (.env).'
+      : msg.includes('too early') || msg.includes('too late') || msg.includes('expired')
+        ? 'Google token expired or system clock mismatch. Please try again.'
+        : 'Invalid or expired Google Sign-In token.';
+    const err = new Error(hint);
+    err.status = 401;
+    throw err;
+  }
+
+  const cleanEmail = typeof payload?.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  if (!cleanEmail || payload?.email_verified === false) {
+    const err = new Error('Verified Google email address is required');
+    err.status = 401;
+    throw err;
+  }
+
+  const cleanName =
+    (typeof payload?.name === 'string' && payload.name.trim()) ||
+    cleanEmail.split('@')[0];
+  const avatar = typeof payload?.picture === 'string' ? payload.picture : null;
+  const googleId = typeof payload?.sub === 'string' ? payload.sub : null;
+
+  let doc = await store.findUserByEmail(cleanEmail);
+  if (doc) {
+    const patch = {};
+    if (avatar && doc.avatar !== avatar) patch.avatar = avatar;
+    if (googleId && !doc.googleId) patch.googleId = googleId;
+    if (Object.keys(patch).length > 0 && typeof store.updateUser === 'function') {
+      doc = (await store.updateUser(doc.id, patch)) || { ...doc, ...patch };
+    }
+    const user = sanitizeUser(doc);
+    return { token: signToken(user), user };
+  }
+
+  const id = crypto.randomUUID();
+  const role = 'fan'; // Always enforce 'fan' on public Google signup
+  const createdAt = Date.now();
+  const newUser = {
+    id,
+    email: cleanEmail,
+    passwordHash: `!google:${crypto.randomUUID()}`,
+    name: cleanName,
+    role,
+    avatar,
+    googleId,
+    provider: 'google',
+    createdAt,
+  };
+
+  await store.createUser(newUser);
+  const user = sanitizeUser(newUser);
   return { token: signToken(user), user };
 }
 
@@ -112,6 +236,7 @@ function requireAdmin(req, res, next) {
 module.exports = {
   signup,
   login,
+  loginWithGoogle,
   signToken,
   verifyToken,
   authenticateToken,

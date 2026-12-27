@@ -220,4 +220,76 @@ describe('Krikbuzz Live Contract & Unit Tests', () => {
     const unknownData = await unknownRes.json();
     assert.match(unknownData.answer, /cannot answer/i);
   });
+
+  it('Google Auth config and verified token sign-in/up work safely', async () => {
+    const cfgRes = await fetch(`${baseUrl}/api/auth/config`);
+    assert.equal(cfgRes.status, 200);
+    const cfgData = await cfgRes.json();
+    assert.equal(typeof cfgData.googleEnabled, 'boolean');
+
+    // Separate app instance with injectable Google token verifier
+    const gCtx = createServerApp({
+      dbPath: ':memory:',
+      disableAsyncAI: true,
+      googleClientId: 'test-client-id.apps.googleusercontent.com',
+      verifyGoogleToken: async (token) => {
+        if (token === 'valid-google-token') {
+          return {
+            sub: 'google-sub-123',
+            email: 'gfan@example.com',
+            email_verified: true,
+            name: 'Google Fan',
+            picture: 'https://example.com/avatar.png',
+          };
+        }
+        throw new Error('Invalid token');
+      },
+    });
+    await new Promise((resolve) => gCtx.server.listen(0, '127.0.0.1', resolve));
+    const gBase = `http://127.0.0.1:${gCtx.server.address().port}`;
+
+    try {
+      const gCfg = await (await fetch(`${gBase}/api/auth/config`)).json();
+      assert.equal(gCfg.googleEnabled, true);
+      assert.equal(gCfg.googleClientId, 'test-client-id.apps.googleusercontent.com');
+
+      const badRes = await fetch(`${gBase}/api/auth/google`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential: 'bad-token' }),
+      });
+      assert.equal(badRes.status, 401);
+
+      const okRes1 = await fetch(`${gBase}/api/auth/google`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential: 'valid-google-token' }),
+      });
+      assert.equal(okRes1.status, 200);
+      const ok1 = await okRes1.json();
+      assert.ok(ok1.token);
+      assert.equal(ok1.user.role, 'fan');
+      assert.equal(ok1.user.provider, 'google');
+      assert.equal(ok1.user.avatar, 'https://example.com/avatar.png');
+
+      // Second Google login returns same user id
+      const okRes2 = await fetch(`${gBase}/api/auth/google`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential: 'valid-google-token' }),
+      });
+      const ok2 = await okRes2.json();
+      assert.equal(ok2.user.id, ok1.user.id);
+
+      // Google-only user cannot authenticate with empty/wrong password
+      const pwRes = await fetch(`${gBase}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'gfan@example.com', password: 'password123' }),
+      });
+      assert.equal(pwRes.status, 401);
+    } finally {
+      await gCtx.close();
+    }
+  });
 });

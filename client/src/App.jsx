@@ -35,6 +35,7 @@ export default function App() {
   const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' });
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [googleClientId, setGoogleClientId] = useState(null);
 
   // Predictions & Leaderboard
   const [selectedBucket, setSelectedBucket] = useState('6-10');
@@ -96,9 +97,8 @@ export default function App() {
   const fetchInitialData = useCallback(async () => {
     try {
       setLoadError('');
-      const [matchRes, ballsRes, lbRes, chatRes] = await Promise.all([
+      const [matchRes, lbRes, chatRes] = await Promise.all([
         fetch(`/api/matches/${MATCH_ID}`),
-        fetch(`/api/matches/${MATCH_ID}/balls?since=0`),
         fetch(`/api/matches/${MATCH_ID}/leaderboard`),
         fetch(`/api/matches/${MATCH_ID}/chat`),
       ]);
@@ -106,9 +106,13 @@ export default function App() {
       if (!matchRes.ok) throw new Error('Unable to load live match data. Please try again.');
 
       const matchData = await matchRes.json();
-      const ballsData = await ballsRes.json();
       const lbData = await lbRes.json();
       const chatData = await chatRes.json();
+
+      const lastSeq = matchData.match?.lastSeq || 0;
+      const startSince = Math.max(0, lastSeq - 60);
+      const ballsRes = await fetch(`/api/matches/${MATCH_ID}/balls?since=${startSince}`);
+      const ballsData = await ballsRes.json();
 
       setMatch(matchData.match);
       setStats(matchData.stats || null);
@@ -116,6 +120,8 @@ export default function App() {
       setBalls(initialBalls.slice(-60).reverse());
       if (initialBalls.length > 0) {
         lastSeqRef.current = initialBalls[initialBalls.length - 1].seq;
+      } else {
+        lastSeqRef.current = lastSeq;
       }
       setLeaderboard(lbData.leaderboard || []);
       setChatMessages(chatData.messages || []);
@@ -159,6 +165,15 @@ export default function App() {
   useEffect(() => {
     fetchInitialData();
   }, [fetchInitialData]);
+
+  useEffect(() => {
+    fetch('/api/auth/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.googleClientId) setGoogleClientId(d.googleClientId);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     fetchMyPredictions();
@@ -303,6 +318,31 @@ export default function App() {
       setAuthBusy(false);
     }
   }
+
+  const handleGoogleCredential = useCallback(async (credential) => {
+    setAuthError('');
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/auth/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Google sign-in failed');
+
+      localStorage.setItem('kb_token', data.token);
+      localStorage.setItem('kb_user', JSON.stringify(data.user));
+      setToken(data.token);
+      setUser(data.user);
+      setAuthModal(false);
+      setAuthForm({ name: '', email: '', password: '' });
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
 
   function handleLogout() {
     localStorage.removeItem('kb_token');
@@ -589,6 +629,8 @@ export default function App() {
         form={authForm}
         error={authError}
         busy={authBusy}
+        googleClientId={googleClientId}
+        onGoogleCredential={handleGoogleCredential}
         onChangeMode={(m) => {
           setAuthError('');
           setAuthMode(m);

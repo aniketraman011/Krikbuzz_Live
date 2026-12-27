@@ -7,7 +7,7 @@ A real-time, mobile-first cricket match centre with AI commentary, over predicti
 - **Client (`client/`)**: React + Vite mobile-first PWA (`manifest.json`, `sw.js` offline scorecard cache, Wicket Push Notifications, Voice "Ask the Match").
 - **API & WebSocket Hub (`server/app.js`)**: Express REST API + native `ws` WebSocket server at `/ws?matchId=<id>&since=<seq>`.
 - **Always-Live Simulator (`server/index.js`, `server/cricket.js`)**: Emits a delivery for match `demo` every 2.5 seconds (`<= 3s`), looping forever across innings and cycles while keeping `seq` monotonically increasing.
-- **Persistent Storage (`server/db.js`)**: Built-in Node.js `node:sqlite` in WAL mode for `users`, `matches`, `balls`, `predictions`, `chat_messages`, and `innings_summaries`.
+- **Persistent Storage (`server/mongo.js`, `server/sqliteStore.js`, `server/db.js`)**: **MongoDB / MongoDB Atlas** when `MONGODB_URI` is set in `.env` (with automatic Windows SRV DNS workaround and atomic sequence counters), falling back to built-in `node:sqlite` (WAL mode) for local/offline runs and tests. Stores `users`, `matches`, `balls`, `predictions`, `chat_messages`, and `innings_summaries`.
 - **Pub/Sub Bus (`server/pubsub.js`)**: In-memory `EventEmitter` by default, or **Redis Pub/Sub** (`REDIS_URL`) to scale the WebSocket hub across multiple server instances.
 - **Grounded AI (`server/ai.js`)**: Supports Gemini, Groq, OpenRouter, or OpenAI via env keys, with a deterministic grounded fallback when no API key is configured.
 

@@ -5,8 +5,14 @@ const express = require('express');
 const cors = require('cors');
 const { WebSocketServer, WebSocket } = require('ws');
 
-const { createDatabase } = require('./db');
-const { signup, login, authenticateToken, requireAdmin } = require('./auth');
+const { createSqliteStore } = require('./sqliteStore');
+const {
+  signup,
+  login,
+  loginWithGoogle,
+  authenticateToken,
+  requireAdmin,
+} = require('./auth');
 const { createPubSub } = require('./pubsub');
 const {
   VALID_BUCKETS,
@@ -23,12 +29,19 @@ const {
 } = require('./ai');
 
 function createServerApp(options = {}) {
-  const db = options.db || createDatabase(options.dbPath);
+  const store = options.store || createSqliteStore(options.dbPath);
   const pubsub = options.pubsub || createPubSub(options.redisUrl);
   const app = express();
 
   app.use(cors());
   app.use(express.json({ limit: '1mb' }));
+
+  // Required by Google Identity Services popup sign-in on localhost and production
+  app.use((_req, res, next) => {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('Referrer-Policy', 'no-referrer-when-downgrade');
+    next();
+  });
 
   // Per-user sliding window rate limiter for chat: 5 messages per 10 seconds
   const chatRateMap = new Map();
@@ -54,8 +67,8 @@ function createServerApp(options = {}) {
   }
 
   // Emit a ball, broadcast immediately (< 1s), then run AI commentary & innings summary asynchronously
-  function emitBall(matchId, input = {}) {
-    const result = recordDelivery(db, matchId, input);
+  async function emitBall(matchId, input = {}) {
+    const result = await recordDelivery(store, matchId, input);
     const { ball, scoredPredictions, endedInnings, endedCycle, matchState } = result;
 
     // 1. Broadcast ball immediately over pub/sub -> WebSocket hub (never blocked by AI)
@@ -80,10 +93,7 @@ function createServerApp(options = {}) {
       setImmediate(async () => {
         try {
           const commentary = await generateBallCommentary(ball);
-          db.prepare('UPDATE balls SET commentary = ? WHERE id = ?').run(
-            commentary,
-            ball.id
-          );
+          await store.updateBallCommentary(matchId, ball.seq, commentary);
           pubsub.publish({
             matchId,
             payload: {
@@ -99,12 +109,15 @@ function createServerApp(options = {}) {
 
         if (endedInnings) {
           try {
-            const stats = getMatchStats(db, matchId, endedCycle, endedInnings);
+            const stats = await getMatchStats(store, matchId, endedCycle, endedInnings);
             const summary = await generateInningsSummary(stats, endedInnings);
-            db.prepare(
-              `INSERT OR REPLACE INTO innings_summaries (match_id, cycle, innings, summary_json, created_at)
-               VALUES (?, ?, ?, ?, ?)`
-            ).run(matchId, endedCycle, endedInnings, JSON.stringify(summary), Date.now());
+            await store.upsertInningsSummary({
+              matchId,
+              cycle: endedCycle,
+              innings: endedInnings,
+              summary,
+              createdAt: Date.now(),
+            });
 
             pubsub.publish({
               matchId,
@@ -127,260 +140,250 @@ function createServerApp(options = {}) {
   // --- REST API ---
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', pubsub: pubsub.mode });
+    res.json({ status: 'ok', database: store.mode, pubsub: pubsub.mode });
   });
 
-  app.post('/api/auth/signup', (req, res) => {
+  app.get('/api/auth/config', (_req, res) => {
+    const googleClientId = (options.googleClientId ?? process.env.GOOGLE_CLIENT_ID ?? '').trim();
+    res.json({
+      googleClientId: googleClientId || null,
+      googleEnabled: Boolean(googleClientId),
+    });
+  });
+
+  app.post('/api/auth/google', async (req, res) => {
     try {
-      const result = signup(db, req.body || {});
+      const result = await loginWithGoogle(store, req.body || {}, {
+        googleClientId: options.googleClientId,
+        verifyGoogleToken: options.verifyGoogleToken,
+      });
+      console.log(`[Google Auth] Signed in ${result.user.email} (${result.user.role})`);
+      res.status(200).json(result);
+    } catch (err) {
+      console.error(`[Google Auth] Failed (${err.status || 401}): ${err.message}`);
+      res.status(err.status || 401).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/auth/signup', async (req, res) => {
+    try {
+      const result = await signup(store, req.body || {});
       res.status(201).json(result);
     } catch (err) {
       res.status(err.status || 400).json({ error: err.message });
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     try {
-      const result = login(db, req.body || {});
+      const result = await login(store, req.body || {});
       res.status(200).json(result);
     } catch (err) {
       res.status(err.status || 401).json({ error: err.message });
     }
   });
 
-  app.get('/api/matches', (_req, res) => {
-    const rows = db.prepare('SELECT id FROM matches ORDER BY id ASC').all();
-    const matches = rows.map((r) => getMatchState(db, r.id));
-    res.json({ matches });
-  });
-
-  app.get('/api/matches/:id', (req, res) => {
-    const state = getMatchState(db, req.params.id);
-    if (!state) return res.status(404).json({ error: 'Match not found' });
-    const stats = getMatchStats(db, req.params.id);
-    return res.json({ match: state, stats });
-  });
-
-  app.get('/api/matches/:id/balls', (req, res) => {
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(req.params.id);
-    if (!match) return res.status(404).json({ error: 'Match not found' });
-
-    const since = Math.max(0, Number.parseInt(req.query.since ?? '0', 10) || 0);
-    const rows = db
-      .prepare(
-        'SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC'
-      )
-      .all(req.params.id, since);
-
-    return res.json({ balls: rows.map(formatBallRow) });
-  });
-
-  app.post('/api/matches/:id/predictions', authenticateToken, (req, res) => {
-    const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(req.params.id);
-    if (!match) return res.status(404).json({ error: 'Match not found' });
-
-    const innings = Number(req.body?.innings);
-    const over = Number(req.body?.over);
-    const bucket = req.body?.bucket;
-
-    if (![1, 2].includes(innings)) {
-      return res.status(400).json({ error: 'innings must be 1 or 2' });
-    }
-    if (!Number.isInteger(over) || over < 1 || over > match.overs_limit) {
-      return res
-        .status(400)
-        .json({ error: `over must be an integer between 1 and ${match.overs_limit}` });
-    }
-    if (!VALID_BUCKETS.includes(bucket)) {
-      return res
-        .status(400)
-        .json({ error: `bucket must be one of: ${VALID_BUCKETS.join(', ')}` });
-    }
-
-    // Lock check: once an over has started (or innings has passed), predictions for it are locked
-    if (innings < match.current_innings) {
-      return res.status(409).json({ error: 'Innings already completed; predictions locked' });
-    }
-
-    if (innings === match.current_innings) {
-      const existingBallInOver = db
-        .prepare(
-          `SELECT 1 FROM balls
-           WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num >= ?
-           LIMIT 1`
-        )
-        .get(match.id, match.cycle, innings, over);
-
-      if (existingBallInOver) {
-        return res
-          .status(409)
-          .json({ error: `Over ${over} has already started; predictions are locked` });
-      }
-    }
-
-    const now = Date.now();
+  app.get('/api/matches', async (_req, res) => {
     try {
-      const result = db
-        .prepare(
-          `INSERT INTO predictions (user_id, match_id, cycle, innings, over_num, bucket, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(req.user.id, match.id, match.cycle, innings, over, bucket, now);
-
-      return res.status(201).json({
-        prediction: {
-          id: result.lastInsertRowid,
-          userId: req.user.id,
-          matchId: match.id,
-          cycle: match.cycle,
-          innings,
-          over,
-          bucket,
-          scored: false,
-          points: null,
-          createdAt: now,
-        },
-      });
+      const ids = await store.listMatchIds();
+      const matches = await Promise.all(ids.map((id) => getMatchState(store, id)));
+      res.json({ matches });
     } catch (err) {
-      if (String(err.message).includes('UNIQUE')) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/matches/:id', async (req, res) => {
+    try {
+      const state = await getMatchState(store, req.params.id);
+      if (!state) return res.status(404).json({ error: 'Match not found' });
+      const stats = await getMatchStats(store, req.params.id);
+      return res.json({ match: state, stats });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/matches/:id/balls', async (req, res) => {
+    try {
+      const match = await store.getMatch(req.params.id);
+      if (!match) return res.status(404).json({ error: 'Match not found' });
+
+      const since = Math.max(0, Number.parseInt(req.query.since ?? '0', 10) || 0);
+      const rows = await store.getBallsSince(req.params.id, since);
+      return res.json({ balls: rows.map(formatBallRow) });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/matches/:id/predictions', authenticateToken, async (req, res) => {
+    try {
+      const match = await store.getMatch(req.params.id);
+      if (!match) return res.status(404).json({ error: 'Match not found' });
+
+      const innings = Number(req.body?.innings);
+      const over = Number(req.body?.over);
+      const bucket = req.body?.bucket;
+
+      if (![1, 2].includes(innings)) {
+        return res.status(400).json({ error: 'innings must be 1 or 2' });
+      }
+      if (!Number.isInteger(over) || over < 1 || over > match.oversLimit) {
         return res
-          .status(409)
-          .json({ error: 'You have already submitted a prediction for this over' });
+          .status(400)
+          .json({ error: `over must be an integer between 1 and ${match.oversLimit}` });
+      }
+      if (!VALID_BUCKETS.includes(bucket)) {
+        return res
+          .status(400)
+          .json({ error: `bucket must be one of: ${VALID_BUCKETS.join(', ')}` });
+      }
+
+      if (innings < match.currentInnings) {
+        return res.status(409).json({ error: 'Innings already completed; predictions locked' });
+      }
+
+      if (innings === match.currentInnings) {
+        const started = await store.hasBallInOrAfterOver(
+          match.id,
+          match.cycle,
+          innings,
+          over
+        );
+        if (started) {
+          return res
+            .status(409)
+            .json({ error: `Over ${over} has already started; predictions are locked` });
+        }
+      }
+
+      const prediction = await store.createPrediction({
+        userId: req.user.id,
+        matchId: match.id,
+        cycle: match.cycle,
+        innings,
+        over,
+        bucket,
+        createdAt: Date.now(),
+      });
+
+      return res.status(201).json({ prediction });
+    } catch (err) {
+      if (err.code === 'DUPLICATE') {
+        return res.status(409).json({ error: err.message });
       }
       return res.status(500).json({ error: 'Failed to save prediction' });
     }
   });
 
-  app.get('/api/matches/:id/predictions', authenticateToken, (req, res) => {
-    const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(req.params.id);
-    if (!match) return res.status(404).json({ error: 'Match not found' });
+  app.get('/api/matches/:id/predictions', authenticateToken, async (req, res) => {
+    try {
+      const match = await store.getMatch(req.params.id);
+      if (!match) return res.status(404).json({ error: 'Match not found' });
 
-    const rows = db
-      .prepare(
-        `SELECT id, innings, over_num AS over, bucket, points, scored, created_at AS createdAt
-         FROM predictions
-         WHERE user_id = ? AND match_id = ? AND cycle = ?
-         ORDER BY innings DESC, over_num DESC`
-      )
-      .all(req.user.id, match.id, match.cycle);
-
-    return res.json({
-      predictions: rows.map((r) => ({ ...r, scored: Boolean(r.scored) })),
-    });
+      const predictions = await store.getUserPredictions(req.user.id, match.id, match.cycle);
+      return res.json({ predictions });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
-  app.get('/api/matches/:id/leaderboard', (req, res) => {
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(req.params.id);
-    if (!match) return res.status(404).json({ error: 'Match not found' });
+  app.get('/api/matches/:id/leaderboard', async (req, res) => {
+    try {
+      const match = await store.getMatch(req.params.id);
+      if (!match) return res.status(404).json({ error: 'Match not found' });
 
-    const rows = db
-      .prepare(
-        `SELECT
-           u.id AS userId,
-           u.name AS name,
-           COALESCE(SUM(COALESCE(p.points, 0)), 0) AS points,
-           COUNT(p.id) AS totalPredictions,
-           SUM(CASE WHEN p.points = 10 THEN 1 ELSE 0 END) AS exactHits
-         FROM predictions p
-         JOIN users u ON u.id = p.user_id
-         WHERE p.match_id = ?
-         GROUP BY u.id, u.name
-         ORDER BY points DESC, exactHits DESC, totalPredictions ASC, u.name ASC
-         LIMIT 50`
-      )
-      .all(req.params.id);
-
-    return res.json({ leaderboard: rows });
+      const leaderboard = await store.getLeaderboard(req.params.id);
+      return res.json({ leaderboard });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
-  app.get('/api/matches/:id/chat', (req, res) => {
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(req.params.id);
-    if (!match) return res.status(404).json({ error: 'Match not found' });
+  app.get('/api/matches/:id/chat', async (req, res) => {
+    try {
+      const match = await store.getMatch(req.params.id);
+      if (!match) return res.status(404).json({ error: 'Match not found' });
 
-    const rows = db
-      .prepare(
-        `SELECT id, match_id AS matchId, user_id AS userId, user_name AS userName, user_role AS userRole, text, created_at AS createdAt
-         FROM chat_messages
-         WHERE match_id = ?
-         ORDER BY id DESC LIMIT 50`
-      )
-      .all(req.params.id);
-
-    return res.json({ messages: rows.reverse() });
+      const messages = await store.getRecentChatMessages(req.params.id, 50);
+      return res.json({ messages });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   app.post('/api/matches/:id/chat', authenticateToken, async (req, res) => {
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(req.params.id);
-    if (!match) return res.status(404).json({ error: 'Match not found' });
+    try {
+      const match = await store.getMatch(req.params.id);
+      if (!match) return res.status(404).json({ error: 'Match not found' });
 
-    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    if (!text) {
-      return res.status(400).json({ error: 'Chat message text is required' });
-    }
-    if (text.length > 500) {
-      return res.status(400).json({ error: 'Message too long (max 500 chars)' });
-    }
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!text) {
+        return res.status(400).json({ error: 'Chat message text is required' });
+      }
+      if (text.length > 500) {
+        return res.status(400).json({ error: 'Message too long (max 500 chars)' });
+      }
 
-    if (isChatRateLimited(req.user.id)) {
-      return res
-        .status(429)
-        .json({ error: 'Rate limit exceeded: max 5 messages per 10 seconds' });
-    }
+      if (isChatRateLimited(req.user.id)) {
+        return res
+          .status(429)
+          .json({ error: 'Rate limit exceeded: max 5 messages per 10 seconds' });
+      }
 
-    const moderation = await moderateChatMessage(text);
-    if (!moderation.allowed) {
-      return res.status(422).json({ error: moderation.reason });
-    }
+      const moderation = await moderateChatMessage(text);
+      if (!moderation.allowed) {
+        return res.status(422).json({ error: moderation.reason });
+      }
 
-    recordChatTimestamp(req.user.id);
+      recordChatTimestamp(req.user.id);
 
-    const now = Date.now();
-    const result = db
-      .prepare(
-        `INSERT INTO chat_messages (match_id, user_id, user_name, user_role, text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(match.id, req.user.id, req.user.name, req.user.role, text, now);
-
-    const message = {
-      id: result.lastInsertRowid,
-      matchId: match.id,
-      userId: req.user.id,
-      userName: req.user.name,
-      userRole: req.user.role,
-      text,
-      createdAt: now,
-    };
-
-    pubsub.publish({
-      matchId: match.id,
-      payload: {
-        type: 'chat',
+      const message = await store.createChatMessage({
         matchId: match.id,
-        message,
-      },
-    });
+        userId: req.user.id,
+        userName: req.user.name,
+        userRole: req.user.role,
+        text,
+        createdAt: Date.now(),
+      });
 
-    return res.status(201).json({ message });
+      pubsub.publish({
+        matchId: match.id,
+        payload: {
+          type: 'chat',
+          matchId: match.id,
+          message,
+        },
+      });
+
+      return res.status(201).json({ message });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   app.post('/api/matches/:id/ask', async (req, res) => {
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(req.params.id);
-    if (!match) return res.status(404).json({ error: 'Match not found' });
+    try {
+      const match = await store.getMatch(req.params.id);
+      if (!match) return res.status(404).json({ error: 'Match not found' });
 
-    const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-    if (!question) {
-      return res.status(400).json({ error: 'Question is required' });
+      const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+      if (!question) {
+        return res.status(400).json({ error: 'Question is required' });
+      }
+
+      const stats = await getMatchStats(store, req.params.id);
+      const answer = await answerMatchQuestion(stats, question);
+      return res.json({ answer });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
     }
-
-    const stats = getMatchStats(db, req.params.id);
-    const answer = await answerMatchQuestion(stats, question);
-    return res.json({ answer });
   });
 
-  app.post('/api/matches/:id/simulate', authenticateToken, requireAdmin, (req, res) => {
+  app.post('/api/matches/:id/simulate', authenticateToken, requireAdmin, async (req, res) => {
     try {
-      const result = emitBall(req.params.id, req.body || {});
+      const result = await emitBall(req.params.id, req.body || {});
       return res.status(201).json(result);
     } catch (err) {
       return res.status(err.status || 400).json({ error: err.message });
@@ -431,7 +434,7 @@ function createServerApp(options = {}) {
     }
   });
 
-  wss.on('connection', (ws, req) => {
+  wss.on('connection', async (ws, req) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const matchId = url.searchParams.get('matchId') || 'demo';
     const sinceParam = url.searchParams.get('since');
@@ -443,33 +446,41 @@ function createServerApp(options = {}) {
       matchId,
       replaying: true,
       buffer: [],
+      closed: false,
     };
 
     const room = getRoom(matchId);
     room.add(client);
 
     ws.on('close', () => {
+      client.closed = true;
       room.delete(client);
       if (room.size === 0) rooms.delete(matchId);
     });
 
     ws.on('error', () => {
+      client.closed = true;
       room.delete(client);
     });
 
     // Replay missed balls in ascending seq order BEFORE live ones
     let lastReplayedSeq = since ?? 0;
-    if (hasSince) {
-      const missedRows = db
-        .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
-        .all(matchId, since);
+    try {
+      if (hasSince) {
+        const missedRows = await store.getBallsSince(matchId, since);
+        if (client.closed) return;
 
-      for (const row of missedRows) {
-        const formatted = formatBallRow(row);
-        safeSend(ws, formatted);
-        lastReplayedSeq = formatted.seq;
+        for (const row of missedRows) {
+          const formatted = formatBallRow(row);
+          safeSend(ws, formatted);
+          lastReplayedSeq = formatted.seq;
+        }
       }
+    } catch (err) {
+      console.error('[WS Replay] Error:', err.message);
     }
+
+    if (client.closed) return;
 
     // Flush any buffered live events that arrived during replay without duplicating seq
     for (const payload of client.buffer) {
@@ -490,9 +501,12 @@ function createServerApp(options = {}) {
     await new Promise((resolve) => wss.close(resolve));
     await new Promise((resolve) => server.close(resolve));
     await pubsub.close();
+    if (!options.store && store.close) {
+      await store.close();
+    }
   }
 
-  return { app, server, wss, db, pubsub, emitBall, close };
+  return { app, server, wss, store, pubsub, emitBall, close };
 }
 
 module.exports = { createServerApp };

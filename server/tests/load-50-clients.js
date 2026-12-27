@@ -44,7 +44,7 @@ async function runLoadTest() {
   );
 
   sentAt = Date.now();
-  ctx.emitBall('demo', { batRuns: 4, extraType: null, isWicket: false });
+  await ctx.emitBall('demo', { batRuns: 4, extraType: null, isWicket: false });
 
   await allReceived;
 

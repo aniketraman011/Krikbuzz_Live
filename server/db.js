@@ -22,6 +22,9 @@ function createDatabase(dbPath = process.env.DB_PATH || path.join(__dirname, '..
       password_hash TEXT NOT NULL,
       name TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'fan' CHECK(role IN ('fan', 'admin')),
+      avatar TEXT,
+      google_id TEXT,
+      provider TEXT NOT NULL DEFAULT 'local',
       created_at INTEGER NOT NULL
     );
 
@@ -110,6 +113,12 @@ function createDatabase(dbPath = process.env.DB_PATH || path.join(__dirname, '..
       UNIQUE(match_id, cycle, innings)
     );
   `);
+
+  // Safely add Google auth columns on existing SQLite DBs created before this change
+  const userCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  if (!userCols.has('avatar')) db.exec('ALTER TABLE users ADD COLUMN avatar TEXT;');
+  if (!userCols.has('google_id')) db.exec('ALTER TABLE users ADD COLUMN google_id TEXT;');
+  if (!userCols.has('provider')) db.exec("ALTER TABLE users ADD COLUMN provider TEXT NOT NULL DEFAULT 'local';");
 
   seedDefaults(db);
   return db;
