@@ -1,4 +1,22 @@
-const TEAMS = {
+import type {
+  BallDoc,
+  Bucket,
+  ExtraType,
+  FormattedBall,
+  InningsTotals,
+  MatchDoc,
+  MatchState,
+  MatchStats,
+  Store,
+} from './types';
+
+interface TeamRoster {
+  short: string;
+  batters: string[];
+  bowlers: string[];
+}
+
+const TEAMS: Record<string, TeamRoster> = {
   India: {
     short: 'IND',
     batters: [
@@ -49,26 +67,26 @@ const TEAMS = {
   },
 };
 
-const VALID_BUCKETS = ['0-5', '6-10', '11+'];
+export const VALID_BUCKETS: Bucket[] = ['0-5', '6-10', '11+'];
 
-function formatOvers(legalBalls) {
+export function formatOvers(legalBalls: number): string {
   const completed = Math.floor(legalBalls / 6);
   const rem = legalBalls % 6;
   return `${completed}.${rem}`;
 }
 
-function calcRunRate(runs, legalBalls) {
+export function calcRunRate(runs: number, legalBalls: number): number {
   if (!legalBalls || legalBalls <= 0) return 0;
   return Number(((runs * 6) / legalBalls).toFixed(2));
 }
 
-function getBucketForRuns(runs) {
+export function getBucketForRuns(runs: number): Bucket {
   if (runs <= 5) return '0-5';
   if (runs <= 10) return '6-10';
   return '11+';
 }
 
-function scorePredictionBucket(predicted, actualBucket) {
+export function scorePredictionBucket(predicted: Bucket, actualBucket: Bucket): number {
   if (predicted === actualBucket) return 10;
   const idxA = VALID_BUCKETS.indexOf(predicted);
   const idxB = VALID_BUCKETS.indexOf(actualBucket);
@@ -76,40 +94,20 @@ function scorePredictionBucket(predicted, actualBucket) {
   return 0;
 }
 
-function formatBallRow(doc) {
+export function formatBallRow(doc: BallDoc | null): FormattedBall | null {
   if (!doc) return null;
   return {
+    ...doc,
     type: 'ball',
-    id: doc.id,
-    matchId: doc.matchId,
-    cycle: doc.cycle,
-    seq: doc.seq,
-    innings: doc.innings,
-    over: doc.over,
-    ballInOver: doc.ballInOver,
     overDisplay: `${doc.over - 1}.${doc.ballInOver}`,
     legalBall: Boolean(doc.legalBall),
-    batsman: doc.batsman,
-    nonStriker: doc.nonStriker,
-    bowler: doc.bowler,
-    runs: doc.runs,
-    batRuns: doc.batRuns,
-    extraRuns: doc.extraRuns,
-    extraType: doc.extraType,
     isWicket: Boolean(doc.isWicket),
-    wicketType: doc.wicketType,
-    dismissedPlayer: doc.dismissedPlayer,
-    totalRuns: doc.totalRuns,
-    totalWickets: doc.totalWickets,
-    totalLegalBalls: doc.totalLegalBalls,
     overs: formatOvers(doc.totalLegalBalls),
     runRate: calcRunRate(doc.totalRuns, doc.totalLegalBalls),
-    commentary: doc.commentary,
-    createdAt: doc.createdAt,
   };
 }
 
-function totalsFromBall(lastBall) {
+function totalsFromBall(lastBall?: BallDoc): InningsTotals {
   if (!lastBall) {
     return {
       runs: 0,
@@ -130,7 +128,7 @@ function totalsFromBall(lastBall) {
   };
 }
 
-async function getMatchState(store, matchId) {
+export async function getMatchState(store: Store, matchId: string): Promise<MatchState | null> {
   const match = await store.getMatch(matchId);
   if (!match) return null;
 
@@ -151,19 +149,7 @@ async function getMatchState(store, matchId) {
   const nextPredictableOver = Math.min(match.oversLimit, currentTotals.startedOver + 1);
 
   return {
-    id: match.id,
-    title: match.title,
-    teamA: match.teamA,
-    teamB: match.teamB,
-    teamAShort: match.teamAShort,
-    teamBShort: match.teamBShort,
-    oversLimit: match.oversLimit,
-    status: match.status,
-    currentInnings: match.currentInnings,
-    battingTeam: match.battingTeam,
-    bowlingTeam: match.bowlingTeam,
-    target: match.target,
-    cycle: match.cycle,
+    ...match,
     runs: currentTotals.runs,
     wickets: currentTotals.wickets,
     legalBalls: currentTotals.legalBalls,
@@ -174,13 +160,24 @@ async function getMatchState(store, matchId) {
     innings1Score: innings1,
     lastSeq: maxSeq,
     latestBall,
-    recentBalls: recentDocs.map(formatBallRow).reverse(),
+    recentBalls: recentDocs
+      .map((d) => formatBallRow(d)!)
+      .reverse(),
     summaries,
-    updatedAt: match.updatedAt,
   };
 }
 
-async function getCurrentLineupState(store, match) {
+interface LineupState {
+  striker: string;
+  nonStriker: string;
+  bowler: string;
+  nextBatterIndex: number;
+  prevLegalBalls: number;
+  prevRuns: number;
+  prevWickets: number;
+}
+
+async function getCurrentLineupState(store: Store, match: MatchDoc): Promise<LineupState> {
   const battingRoster = (TEAMS[match.battingTeam] || TEAMS.India).batters;
   const bowlingRoster = (TEAMS[match.bowlingTeam] || TEAMS.Australia).bowlers;
 
@@ -241,15 +238,15 @@ async function getCurrentLineupState(store, match) {
   };
 }
 
-function generateRandomDelivery(lineup) {
+function generateRandomDelivery(lineup: LineupState) {
   const roll = Math.random();
   let batRuns = 0;
   let extraRuns = 0;
-  let extraType = null;
+  let extraType: ExtraType = null;
   let legalBall = true;
   let isWicket = false;
-  let wicketType = null;
-  let dismissedPlayer = null;
+  let wicketType: string | null = null;
+  let dismissedPlayer: string | null = null;
 
   if (roll < 0.05) {
     extraType = 'wide';
@@ -291,10 +288,34 @@ function generateRandomDelivery(lineup) {
   };
 }
 
-async function recordDelivery(store, matchId, input = {}) {
+export interface DeliveryInput {
+  batsman?: string;
+  nonStriker?: string;
+  bowler?: string;
+  runs?: number;
+  batRuns?: number;
+  extraRuns?: number;
+  extraType?: ExtraType;
+  legalBall?: boolean;
+  isWicket?: boolean;
+  wicketType?: string | null;
+  dismissedPlayer?: string | null;
+}
+
+export interface ScoredPredictionEvent {
+  userId: string;
+  innings: number;
+  over: number;
+  predicted: Bucket;
+  actualBucket: Bucket;
+  actualRuns: number;
+  points: number;
+}
+
+export async function recordDelivery(store: Store, matchId: string, input: DeliveryInput = {}) {
   const match = await store.getMatch(matchId);
   if (!match) {
-    const err = new Error('Match not found');
+    const err = new Error('Match not found') as Error & { status?: number };
     err.status = 404;
     throw err;
   }
@@ -302,7 +323,7 @@ async function recordDelivery(store, matchId, input = {}) {
   const lineup = await getCurrentLineupState(store, match);
   const sim = generateRandomDelivery(lineup);
 
-  const extraType = input.extraType !== undefined ? input.extraType : sim.extraType;
+  const extraType: ExtraType = input.extraType !== undefined ? input.extraType : sim.extraType;
   const legalBall =
     extraType === 'wide' || extraType === 'noball'
       ? false
@@ -310,8 +331,7 @@ async function recordDelivery(store, matchId, input = {}) {
         ? Boolean(input.legalBall)
         : sim.legalBall;
 
-  const isWicket =
-    input.isWicket !== undefined ? Boolean(input.isWicket) : sim.isWicket;
+  const isWicket = input.isWicket !== undefined ? Boolean(input.isWicket) : sim.isWicket;
   const batRuns =
     input.batRuns !== undefined
       ? Number(input.batRuns)
@@ -324,8 +344,7 @@ async function recordDelivery(store, matchId, input = {}) {
       : extraType === 'wide' || extraType === 'noball'
         ? 1
         : 0;
-  const totalBallRuns =
-    input.runs !== undefined ? Number(input.runs) : batRuns + extraRuns;
+  const totalBallRuns = input.runs !== undefined ? Number(input.runs) : batRuns + extraRuns;
 
   const batsman = input.batsman || lineup.striker;
   const nonStriker = input.nonStriker || lineup.nonStriker;
@@ -370,10 +389,9 @@ async function recordDelivery(store, matchId, input = {}) {
     createdAt: now,
   });
 
-  const ball = formatBallRow(savedBall);
+  const ball = formatBallRow(savedBall)!;
 
-  // Check if over completed -> score predictions for (matchId, cycle, innings, overNum)
-  let scoredPredictions = [];
+  const scoredPredictions: ScoredPredictionEvent[] = [];
   const overCompleted = legalBall && newTotalLegalBalls % 6 === 0;
   if (overCompleted) {
     const [overRuns, pending] = await Promise.all([
@@ -397,7 +415,6 @@ async function recordDelivery(store, matchId, input = {}) {
     }
   }
 
-  // Check if innings ended
   const maxBalls = match.oversLimit * 6;
   const targetChased =
     match.currentInnings === 2 &&
@@ -406,7 +423,7 @@ async function recordDelivery(store, matchId, input = {}) {
   const inningsEnded =
     newTotalWickets >= 10 || newTotalLegalBalls >= maxBalls || targetChased;
 
-  let endedInnings = null;
+  let endedInnings: number | null = null;
   let matchLooped = false;
 
   if (inningsEnded) {
@@ -453,13 +470,13 @@ async function recordDelivery(store, matchId, input = {}) {
   };
 }
 
-async function getMatchStats(
-  store,
-  matchId,
-  cycleOverride = null,
-  inningsOverride = null,
-  preloadedState = null
-) {
+export async function getMatchStats(
+  store: Store,
+  matchId: string,
+  cycleOverride: number | null = null,
+  inningsOverride: number | null = null,
+  preloadedState: MatchState | null = null
+): Promise<MatchStats | null> {
   const match = await store.getMatch(matchId);
   if (!match) return null;
 
@@ -469,12 +486,20 @@ async function getMatchStats(
     preloadedState ? Promise.resolve(preloadedState) : getMatchState(store, matchId),
   ]);
 
-  const batters = new Map();
-  const bowlers = new Map();
+  if (!state) return null;
+
+  const batters = new Map<
+    string,
+    { name: string; innings: number; runs: number; balls: number; fours: number; sixes: number; out: boolean }
+  >();
+  const bowlers = new Map<
+    string,
+    { name: string; innings: number; runsConceded: number; legalBalls: number; wickets: number }
+  >();
   const extras = { wide: 0, noball: 0, bye: 0, legbye: 0, total: 0 };
   let totalFours = 0;
   let totalSixes = 0;
-  const overRuns = {};
+  const overRuns: Record<string, number> = {};
 
   for (const b of balls) {
     const key = `${b.innings}:${b.batsman}`;
@@ -489,7 +514,7 @@ async function getMatchStats(
         out: false,
       });
     }
-    const bat = batters.get(key);
+    const bat = batters.get(key)!;
     bat.runs += b.batRuns;
     if (b.extraType !== 'wide') bat.balls += 1;
     if (b.batRuns === 4) {
@@ -514,13 +539,13 @@ async function getMatchStats(
         wickets: 0,
       });
     }
-    const bowl = bowlers.get(bowlKey);
+    const bowl = bowlers.get(bowlKey)!;
     bowl.runsConceded += b.runs;
     if (b.legalBall) bowl.legalBalls += 1;
     if (b.isWicket && b.wicketType !== 'runout') bowl.wickets += 1;
 
-    if (b.extraType && extras[b.extraType] !== undefined) {
-      extras[b.extraType] += b.extraRuns;
+    if (b.extraType && b.extraType in extras) {
+      extras[b.extraType as keyof typeof extras] += b.extraRuns;
       extras.total += b.extraRuns;
     }
 
@@ -565,15 +590,3 @@ async function getMatchStats(
     overRuns,
   };
 }
-
-module.exports = {
-  VALID_BUCKETS,
-  formatOvers,
-  calcRunRate,
-  getBucketForRuns,
-  scorePredictionBucket,
-  formatBallRow,
-  getMatchState,
-  recordDelivery,
-  getMatchStats,
-};

@@ -4,8 +4,8 @@ A real-time, mobile-first cricket match centre with AI commentary, over predicti
 
 ## Architecture
 
-- **Client (`client/`)**: React + Vite mobile-first PWA (`manifest.json`, `sw.js` offline scorecard cache, Wicket Push Notifications, Voice "Ask the Match").
-- **API & WebSocket Hub (`server/app.js`)**: Express REST API + native `ws` WebSocket server at `/ws?matchId=<id>&since=<seq>`.
+- **Client (`client/`)**: TypeScript React + Vite mobile-first PWA (`manifest.json`, `sw.js` offline scorecard cache, Wicket Push Notifications, Voice "Ask the Match"). Uses native WebSockets (`/ws`) in realtime mode and automatically falls back to `since=<seq>` polling (`2.5s`) on Vercel serverless.
+- **API & WebSocket Hub (`server/*.ts`, `api/index.ts`)**: Express REST API written in TypeScript + native `ws` WebSocket server at `/ws?matchId=<id>&since=<seq>` for local/Node runs, plus a Vercel Serverless Function entrypoint (`api/index.ts`) with lazy auto-tick simulation backed by MongoDB Atlas.
 - **Always-Live Simulator (`server/index.js`, `server/cricket.js`)**: Emits a delivery for match `demo` every 2.5 seconds (`<= 3s`), looping forever across innings and cycles while keeping `seq` monotonically increasing.
 - **Persistent Storage (`server/mongo.js`, `server/sqliteStore.js`, `server/db.js`)**: **MongoDB / MongoDB Atlas** when `MONGODB_URI` is set in `.env` (with automatic Windows SRV DNS workaround and atomic sequence counters), falling back to built-in `node:sqlite` (WAL mode) for local/offline runs and tests. Stores `users`, `matches`, `balls`, `predictions`, `chat_messages`, and `innings_summaries`.
 - **Pub/Sub Bus (`server/pubsub.js`)**: In-memory `EventEmitter` by default, or **Redis Pub/Sub** (`REDIS_URL`) to scale the WebSocket hub across multiple server instances.

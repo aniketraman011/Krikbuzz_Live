@@ -1,14 +1,20 @@
 import React from 'react';
 import { Activity, MessageSquare, Sparkles, Trophy } from 'lucide-react';
+import type { TabId } from '../types';
 
-const ITEMS = [
+const ITEMS: Array<{ id: TabId; label: string; icon: React.ComponentType<{ size?: number }> }> = [
   { id: 'commentary', label: 'Commentary', icon: Activity },
   { id: 'predict', label: 'Predict & Rank', icon: Trophy },
   { id: 'chat', label: 'Fan Chat', icon: MessageSquare },
   { id: 'ask', label: 'Ask the Match', icon: Sparkles },
 ];
 
-export default function BottomNav({ activeTab, onChange }) {
+interface BottomNavProps {
+  activeTab: TabId;
+  onChange: (tab: TabId) => void;
+}
+
+export default function BottomNav({ activeTab, onChange }: BottomNavProps) {
   return (
     <nav className="bottom-nav" aria-label="Mobile navigation">
       {ITEMS.map((item) => {

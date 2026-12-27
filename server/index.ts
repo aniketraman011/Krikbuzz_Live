@@ -1,7 +1,8 @@
-require('dotenv').config();
-const { createServerApp } = require('./app');
-const { createMongoStore } = require('./mongo');
-const { createSqliteStore } = require('./sqliteStore');
+import 'dotenv/config';
+import { createServerApp } from './app';
+import { createMongoStore } from './mongo';
+import { createSqliteStore } from './sqliteStore';
+import type { Store } from './types';
 
 const PORT = Number(process.env.PORT || 3001);
 const SIMULATOR_INTERVAL_MS = Math.min(
@@ -9,11 +10,11 @@ const SIMULATOR_INTERVAL_MS = Math.min(
   Math.max(500, Number(process.env.SIMULATOR_INTERVAL_MS || 2500))
 );
 
-let simTimer = null;
-let appCtx = null;
+let simTimer: NodeJS.Timeout | null = null;
+let appCtx: ReturnType<typeof createServerApp> | null = null;
 
-async function start() {
-  let store;
+async function start(): Promise<void> {
+  let store: Store;
   const mongoUri = (process.env.MONGODB_URI || '').trim();
 
   if (mongoUri) {
@@ -21,8 +22,10 @@ async function start() {
       store = await createMongoStore(mongoUri, process.env.MONGODB_DB_NAME);
       console.log(`[Krikbuzz Live] Connected to MongoDB (db: ${store.dbName})`);
     } catch (err) {
-      console.error(`[Krikbuzz Live] MongoDB connection failed: ${err.message}`);
-      console.error('[Krikbuzz Live] Falling back to SQLite storage until MongoDB credentials are fixed.');
+      console.error(`[Krikbuzz Live] MongoDB connection failed: ${(err as Error).message}`);
+      console.error(
+        '[Krikbuzz Live] Falling back to SQLite storage until MongoDB credentials are fixed.'
+      );
       store = createSqliteStore();
     }
   } else {
@@ -33,13 +36,13 @@ async function start() {
   const { server, emitBall, pubsub } = appCtx;
 
   let emitting = false;
+  let lastSimErrorAt = 0;
+
   server.listen(PORT, () => {
     console.log(
       `[Krikbuzz Live] Server listening on http://localhost:${PORT} (db: ${store.mode}, pubsub: ${pubsub.mode})`
     );
 
-    let lastSimErrorAt = 0;
-    // Always-live demo match simulator: at least one ball every 3 seconds, looping forever
     simTimer = setInterval(async () => {
       if (emitting) return;
       emitting = true;
@@ -49,7 +52,7 @@ async function start() {
         const now = Date.now();
         if (now - lastSimErrorAt > 15_000) {
           lastSimErrorAt = now;
-          console.error('[Simulator] Error emitting ball:', err.message);
+          console.error('[Simulator] Error emitting ball:', (err as Error).message);
         }
       } finally {
         emitting = false;
@@ -58,7 +61,7 @@ async function start() {
   });
 }
 
-async function shutdown() {
+async function shutdown(): Promise<void> {
   if (simTimer) clearInterval(simTimer);
   if (appCtx) await appCtx.close();
   process.exit(0);

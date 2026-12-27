@@ -1,13 +1,19 @@
-const ABUSE_PATTERNS = [
+import type { FormattedBall, InningsSummary, MatchStats } from './types';
+
+const ABUSE_PATTERNS: RegExp[] = [
   /\b(fuck|shit|bitch|asshole|bastard|dick|cunt|whore|slut|retard|faggot|nigger|chutiya|madarchod|behenchod|bhosdike|randi|harami|kamina)\b/i,
   /\b(kill yourself|kys|die|murder you|rape)\b/i,
 ];
 
-async function callLLM(systemPrompt, userPrompt, maxTokens = 160) {
+async function callLLM(systemPrompt: string, userPrompt: string, maxTokens = 160): Promise<string | null> {
   const geminiKey = process.env.GEMINI_API_KEY;
   const groqKey = process.env.GROQ_API_KEY;
   const openrouterKey = process.env.OPENROUTER_API_KEY;
   const openaiKey = process.env.OPENAI_API_KEY;
+
+  if (!geminiKey && !groqKey && !openrouterKey && !openaiKey) {
+    return null;
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
@@ -26,7 +32,9 @@ async function callLLM(systemPrompt, userPrompt, maxTokens = 160) {
         }),
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
         const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
         if (text) return text;
       }
@@ -71,7 +79,9 @@ async function callLLM(systemPrompt, userPrompt, maxTokens = 160) {
         }),
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
         const text = data?.choices?.[0]?.message?.content?.trim();
         if (text) return text;
       }
@@ -84,7 +94,7 @@ async function callLLM(systemPrompt, userPrompt, maxTokens = 160) {
   return null;
 }
 
-function deterministicCommentary(ball) {
+export function deterministicCommentary(ball: FormattedBall): string {
   const prefix = `${ball.overDisplay} ${ball.bowler} to ${ball.batsman}`;
   if (ball.isWicket) {
     return `${prefix}: OUT! ${ball.dismissedPlayer || ball.batsman} is ${ball.wicketType || 'dismissed'} — score moves to ${ball.totalRuns}/${ball.totalWickets}.`;
@@ -107,7 +117,7 @@ function deterministicCommentary(ball) {
   return `${prefix}: ${ball.runs} run${ball.runs === 1 ? '' : 's'} taken, moving the score to ${ball.totalRuns}/${ball.totalWickets}.`;
 }
 
-async function generateBallCommentary(ball) {
+export async function generateBallCommentary(ball: FormattedBall): Promise<string> {
   const ballFact = {
     over: ball.overDisplay,
     batsman: ball.batsman,
@@ -129,22 +139,24 @@ async function generateBallCommentary(ball) {
   return llm || deterministicCommentary(ball);
 }
 
-function deterministicAnswer(stats, question) {
+function deterministicAnswer(stats: MatchStats | null, question: string): string {
   if (!stats || stats.totalBallsRecorded === 0) {
     return 'No balls have been bowled in this match cycle yet, so there are no recorded stats to answer that.';
   }
 
   const q = question.toLowerCase();
 
-  // Check for specific player mentioned in question
-  const matchedBatter = stats.topScorers.find((b) =>
-    q.includes(b.name.toLowerCase()) || q.includes(b.name.split(' ').pop().toLowerCase())
+  const matchedBatter = stats.topScorers.find(
+    (b) => q.includes(b.name.toLowerCase()) || q.includes(b.name.split(' ').pop()!.toLowerCase())
   );
-  const matchedBowler = stats.topBowlers.find((b) =>
-    q.includes(b.name.toLowerCase()) || q.includes(b.name.split(' ').pop().toLowerCase())
+  const matchedBowler = stats.topBowlers.find(
+    (b) => q.includes(b.name.toLowerCase()) || q.includes(b.name.split(' ').pop()!.toLowerCase())
   );
 
-  if (matchedBatter && (q.includes('run') || q.includes('score') || q.includes('bat') || q.includes('strike') || !matchedBowler)) {
+  if (
+    matchedBatter &&
+    (q.includes('run') || q.includes('score') || q.includes('bat') || q.includes('strike') || !matchedBowler)
+  ) {
     return `${matchedBatter.name} has scored ${matchedBatter.runs} runs off ${matchedBatter.balls} balls (${matchedBatter.fours} fours, ${matchedBatter.sixes} sixes, SR ${matchedBatter.strikeRate})${matchedBatter.out ? ' [out]' : ' [not out]'}.`;
   }
 
@@ -180,7 +192,7 @@ function deterministicAnswer(stats, question) {
   return 'I cannot answer that from the available match data. Try asking about the current score, run rate, top scorer, leading wicket-taker, boundaries, or extras.';
 }
 
-async function answerMatchQuestion(stats, question) {
+export async function answerMatchQuestion(stats: MatchStats | null, question: string): Promise<string> {
   if (!question || typeof question !== 'string' || !question.trim()) {
     return 'Please ask a question about the match.';
   }
@@ -202,7 +214,9 @@ async function answerMatchQuestion(stats, question) {
   return llm || deterministicAnswer(stats, question);
 }
 
-async function moderateChatMessage(text) {
+export async function moderateChatMessage(
+  text: string
+): Promise<{ allowed: boolean; reason?: string }> {
   if (!text || typeof text !== 'string' || !text.trim()) {
     return { allowed: false, reason: 'Message cannot be empty' };
   }
@@ -210,11 +224,13 @@ async function moderateChatMessage(text) {
   const clean = text.trim();
   for (const pattern of ABUSE_PATTERNS) {
     if (pattern.test(clean)) {
-      return { allowed: false, reason: 'Message blocked by AI moderation: abusive or hateful language is not allowed.' };
+      return {
+        allowed: false,
+        reason: 'Message blocked by AI moderation: abusive or hateful language is not allowed.',
+      };
     }
   }
 
-  // Optional LLM moderation if key is configured
   const llm = await callLLM(
     'You are a strict chat moderator for a family-friendly cricket match chat. Reply ONLY "ALLOW" or "BLOCK" (if the message contains abuse, hate speech, harassment, slurs, or threats).',
     clean,
@@ -228,11 +244,14 @@ async function moderateChatMessage(text) {
   return { allowed: true };
 }
 
-async function generateInningsSummary(stats, innings) {
+export async function generateInningsSummary(
+  stats: MatchStats,
+  innings: number
+): Promise<InningsSummary> {
   const topBat = stats.topScorers[0];
   const topBowl = stats.topBowlers[0];
 
-  const fallback = {
+  const fallback: InningsSummary = {
     innings,
     headline: `Innings ${innings} Complete: ${stats.battingTeam} finished at ${stats.score} (${stats.overs} ov, RR ${stats.runRate})`,
     highlights: [
@@ -255,7 +274,7 @@ async function generateInningsSummary(stats, innings) {
   if (llm) {
     try {
       const cleaned = llm.replace(/```json|```/g, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const parsed = JSON.parse(cleaned) as { headline?: string; highlights?: string[] };
       if (parsed.headline && Array.isArray(parsed.highlights) && parsed.highlights.length === 3) {
         return { innings, headline: parsed.headline, highlights: parsed.highlights };
       }
@@ -266,10 +285,3 @@ async function generateInningsSummary(stats, innings) {
 
   return fallback;
 }
-
-module.exports = {
-  generateBallCommentary,
-  answerMatchQuestion,
-  moderateChatMessage,
-  generateInningsSummary,
-};

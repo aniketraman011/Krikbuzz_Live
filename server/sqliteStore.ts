@@ -1,6 +1,7 @@
-const { createDatabase } = require('./db');
+import { createDatabase } from './db';
+import type { BallDoc, Bucket, ChatMessageDoc, MatchDoc, Store, UserDoc } from './types';
 
-function mapMatchRow(row) {
+function mapMatchRow(row: any): MatchDoc | null {
   if (!row) return null;
   return {
     id: row.id,
@@ -20,7 +21,7 @@ function mapMatchRow(row) {
   };
 }
 
-function mapBallRow(row) {
+function mapBallRow(row: any): BallDoc | null {
   if (!row) return null;
   return {
     id: row.id,
@@ -49,18 +50,16 @@ function mapBallRow(row) {
   };
 }
 
-function createSqliteStore(dbPath) {
+export function createSqliteStore(dbPath?: string): Store {
   const db = createDatabase(dbPath);
 
   return {
     mode: 'sqlite',
-    db,
 
     async close() {
       db.close();
     },
 
-    // --- Users ---
     async findUserByEmail(email) {
       const row = db
         .prepare(
@@ -68,7 +67,7 @@ function createSqliteStore(dbPath) {
            FROM users WHERE email = ?`
         )
         .get(email);
-      return row || null;
+      return (row as UserDoc) || null;
     },
 
     async createUser(userDoc) {
@@ -89,8 +88,8 @@ function createSqliteStore(dbPath) {
         );
         return { ...userDoc };
       } catch (err) {
-        if (String(err.message).includes('UNIQUE')) {
-          const dup = new Error('Email is already registered');
+        if (String((err as Error).message).includes('UNIQUE')) {
+          const dup = new Error('Email is already registered') as Error & { code?: string };
           dup.code = 'DUPLICATE';
           throw dup;
         }
@@ -99,14 +98,14 @@ function createSqliteStore(dbPath) {
     },
 
     async updateUser(id, patch) {
-      const colMap = {
+      const colMap: Record<string, string> = {
         name: 'name',
         avatar: 'avatar',
         googleId: 'google_id',
         provider: 'provider',
       };
-      const sets = [];
-      const vals = [];
+      const sets: string[] = [];
+      const vals: unknown[] = [];
       for (const [key, val] of Object.entries(patch)) {
         if (colMap[key]) {
           sets.push(`${colMap[key]} = ?`);
@@ -123,24 +122,22 @@ function createSqliteStore(dbPath) {
            FROM users WHERE id = ?`
         )
         .get(id);
-      return row || null;
+      return (row as UserDoc) || null;
     },
 
-    // --- Matches ---
     async getMatch(matchId) {
       const row = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
       return mapMatchRow(row);
     },
 
     async listMatchIds() {
-      return db
-        .prepare('SELECT id FROM matches ORDER BY id ASC')
-        .all()
-        .map((r) => r.id);
+      return (db.prepare('SELECT id FROM matches ORDER BY id ASC').all() as Array<{ id: string }>).map(
+        (r) => r.id
+      );
     },
 
     async updateMatch(matchId, patch) {
-      const colMap = {
+      const colMap: Record<string, string> = {
         currentInnings: 'current_innings',
         battingTeam: 'batting_team',
         bowlingTeam: 'bowling_team',
@@ -149,8 +146,8 @@ function createSqliteStore(dbPath) {
         status: 'status',
         updatedAt: 'updated_at',
       };
-      const sets = [];
-      const vals = [];
+      const sets: string[] = [];
+      const vals: unknown[] = [];
       for (const [key, val] of Object.entries(patch)) {
         if (colMap[key]) {
           sets.push(`${colMap[key]} = ?`);
@@ -162,18 +159,17 @@ function createSqliteStore(dbPath) {
       db.prepare(`UPDATE matches SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
     },
 
-    // --- Balls ---
     async getMaxSeq(matchId) {
       const row = db
         .prepare('SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM balls WHERE match_id = ?')
-        .get(matchId);
+        .get(matchId) as { maxSeq: number };
       return row.maxSeq;
     },
 
     async nextSeq(matchId) {
       const row = db
         .prepare('SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM balls WHERE match_id = ?')
-        .get(matchId);
+        .get(matchId) as { maxSeq: number };
       return row.maxSeq + 1;
     },
 
@@ -218,7 +214,7 @@ function createSqliteStore(dbPath) {
       return db
         .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
         .all(matchId, since)
-        .map(mapBallRow);
+        .map((r: any) => mapBallRow(r)!);
     },
 
     async getRecentBalls(matchId, cycle, innings, limit = 12) {
@@ -229,7 +225,7 @@ function createSqliteStore(dbPath) {
            ORDER BY seq DESC LIMIT ?`
         )
         .all(matchId, cycle, innings, limit)
-        .map(mapBallRow);
+        .map((r: any) => mapBallRow(r)!);
     },
 
     async getInningsBalls(matchId, cycle, innings) {
@@ -240,7 +236,7 @@ function createSqliteStore(dbPath) {
            ORDER BY seq ASC`
         )
         .all(matchId, cycle, innings)
-        .map(mapBallRow);
+        .map((r: any) => mapBallRow(r)!);
     },
 
     async getCycleBalls(matchId, cycle, inningsOverride = null) {
@@ -252,7 +248,7 @@ function createSqliteStore(dbPath) {
              ORDER BY seq ASC`
           )
           .all(matchId, cycle, inningsOverride)
-          .map(mapBallRow);
+          .map((r: any) => mapBallRow(r)!);
       }
       return db
         .prepare(
@@ -261,7 +257,7 @@ function createSqliteStore(dbPath) {
            ORDER BY seq ASC`
         )
         .all(matchId, cycle)
-        .map(mapBallRow);
+        .map((r: any) => mapBallRow(r)!);
     },
 
     async hasBallInOrAfterOver(matchId, cycle, innings, over) {
@@ -282,7 +278,7 @@ function createSqliteStore(dbPath) {
            FROM balls
            WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ?`
         )
-        .get(matchId, cycle, innings, over);
+        .get(matchId, cycle, innings, over) as { overRuns: number };
       return row.overRuns;
     },
 
@@ -294,7 +290,6 @@ function createSqliteStore(dbPath) {
       );
     },
 
-    // --- Predictions ---
     async createPrediction(predDoc) {
       try {
         const res = db
@@ -324,8 +319,10 @@ function createSqliteStore(dbPath) {
           createdAt: predDoc.createdAt,
         };
       } catch (err) {
-        if (String(err.message).includes('UNIQUE')) {
-          const dup = new Error('You have already submitted a prediction for this over');
+        if (String((err as Error).message).includes('UNIQUE')) {
+          const dup = new Error('You have already submitted a prediction for this over') as Error & {
+            code?: string;
+          };
           dup.code = 'DUPLICATE';
           throw dup;
         }
@@ -342,7 +339,7 @@ function createSqliteStore(dbPath) {
            ORDER BY innings DESC, over_num DESC`
         )
         .all(userId, matchId, cycle)
-        .map((r) => ({ ...r, scored: Boolean(r.scored) }));
+        .map((r: any) => ({ ...r, scored: Boolean(r.scored) }));
     },
 
     async getPendingPredictionsForOver(matchId, cycle, innings, over) {
@@ -351,7 +348,7 @@ function createSqliteStore(dbPath) {
           `SELECT id, user_id AS userId, bucket FROM predictions
            WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ? AND scored = 0`
         )
-        .all(matchId, cycle, innings, over);
+        .all(matchId, cycle, innings, over) as Array<{ id: number; userId: string; bucket: Bucket }>;
     },
 
     async scorePrediction(id, points) {
@@ -377,17 +374,17 @@ function createSqliteStore(dbPath) {
         .all(matchId);
     },
 
-    // --- Chat ---
     async getRecentChatMessages(matchId, limit = 50) {
-      return db
-        .prepare(
-          `SELECT id, match_id AS matchId, user_id AS userId, user_name AS userName, user_role AS userRole, text, created_at AS createdAt
-           FROM chat_messages
-           WHERE match_id = ?
-           ORDER BY id DESC LIMIT ?`
-        )
-        .all(matchId, limit)
-        .reverse();
+      return (
+        db
+          .prepare(
+            `SELECT id, match_id AS matchId, user_id AS userId, user_name AS userName, user_role AS userRole, text, created_at AS createdAt
+             FROM chat_messages
+             WHERE match_id = ?
+             ORDER BY id DESC LIMIT ?`
+          )
+          .all(matchId, limit) as ChatMessageDoc[]
+      ).reverse();
     },
 
     async createChatMessage(msgDoc) {
@@ -407,7 +404,6 @@ function createSqliteStore(dbPath) {
       return { id: Number(res.lastInsertRowid), ...msgDoc };
     },
 
-    // --- Innings Summaries ---
     async upsertInningsSummary({ matchId, cycle, innings, summary, createdAt }) {
       db.prepare(
         `INSERT OR REPLACE INTO innings_summaries (match_id, cycle, innings, summary_json, created_at)
@@ -422,9 +418,7 @@ function createSqliteStore(dbPath) {
            WHERE match_id = ? AND cycle = ? ORDER BY innings ASC`
         )
         .all(matchId, cycle)
-        .map((r) => ({ innings: r.innings, ...JSON.parse(r.summary_json) }));
+        .map((r: any) => ({ innings: r.innings, ...JSON.parse(r.summary_json) }));
     },
   };
 }
-
-module.exports = { createSqliteStore };

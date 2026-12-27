@@ -1,6 +1,17 @@
 import React from 'react';
 import { Bell, BellOff, LogIn, LogOut, Zap } from 'lucide-react';
 import { getAvatarColor, getInitials } from '../utils/ballFormat';
+import type { User, WsStatus } from '../types';
+
+interface TopBarProps {
+  wsStatus: WsStatus;
+  notifyEnabled: boolean;
+  onToggleNotifications: () => void;
+  user: User | null;
+  onOpenAuth: () => void;
+  onLogout: () => void;
+  onAdminSimulate: () => void;
+}
 
 export default function TopBar({
   wsStatus,
@@ -10,7 +21,7 @@ export default function TopBar({
   onOpenAuth,
   onLogout,
   onAdminSimulate,
-}) {
+}: TopBarProps) {
   const statusLabel =
     wsStatus === 'live'
       ? 'LIVE'
@@ -32,7 +43,7 @@ export default function TopBar({
         </div>
 
         <div className="header-actions">
-          <span className="live-pill" aria-live="polite" title="Live WebSocket Status">
+          <span className="live-pill" aria-live="polite" title="Live Connection Status">
             <span className={`live-dot ${wsStatus}`} />
             {statusLabel}
           </span>

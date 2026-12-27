@@ -1,9 +1,20 @@
-const dns = require('node:dns');
-const crypto = require('node:crypto');
-const bcrypt = require('bcryptjs');
-const { MongoClient } = require('mongodb');
+import dns from 'node:dns';
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import { MongoClient } from 'mongodb';
+import type {
+  BallDoc,
+  Bucket,
+  ChatMessageDoc,
+  InningsSummary,
+  LeaderboardEntry,
+  MatchDoc,
+  PredictionDoc,
+  Store,
+  UserDoc,
+} from './types';
 
-async function connectMongoClient(uri) {
+async function connectMongoClient(uri: string): Promise<MongoClient> {
   const opts = {
     serverSelectionTimeoutMS: 12_000,
     socketTimeoutMS: 20_000,
@@ -16,8 +27,7 @@ async function connectMongoClient(uri) {
     await client.connect();
     return client;
   } catch (err) {
-    // Workaround for Windows stub resolvers that refuse Node c-ares SRV lookups
-    if (String(err.message || '').includes('querySrv ECONNREFUSED')) {
+    if (String((err as Error).message || '').includes('querySrv ECONNREFUSED')) {
       dns.setServers(['8.8.8.8', '1.1.1.1']);
       const client = new MongoClient(uri, opts);
       await client.connect();
@@ -27,7 +37,7 @@ async function connectMongoClient(uri) {
   }
 }
 
-function getDbNameFromUri(uri, fallback = 'krikbuzz_live') {
+function getDbNameFromUri(uri: string, fallback = 'krikbuzz_live'): string {
   try {
     const parsed = new URL(uri);
     const fromPath = parsed.pathname.replace(/^\//, '').trim();
@@ -37,10 +47,10 @@ function getDbNameFromUri(uri, fallback = 'krikbuzz_live') {
   }
 }
 
-async function createMongoStore(
-  uri = process.env.MONGODB_URI,
-  dbName = process.env.MONGODB_DB_NAME
-) {
+export async function createMongoStore(
+  uri: string = process.env.MONGODB_URI || '',
+  dbName: string | undefined = process.env.MONGODB_DB_NAME
+): Promise<Store> {
   if (!uri || !uri.trim()) {
     throw new Error('MONGODB_URI is required to create MongoDB store');
   }
@@ -49,15 +59,20 @@ async function createMongoStore(
   const resolvedDbName = (dbName && dbName.trim()) || getDbNameFromUri(uri.trim());
   const db = client.db(resolvedDbName);
 
-  const users = db.collection('users');
-  const matches = db.collection('matches');
-  const balls = db.collection('balls');
-  const predictions = db.collection('predictions');
-  const chatMessages = db.collection('chat_messages');
-  const inningsSummaries = db.collection('innings_summaries');
-  const counters = db.collection('counters');
+  const users = db.collection<UserDoc>('users');
+  const matches = db.collection<MatchDoc>('matches');
+  const balls = db.collection<BallDoc>('balls');
+  const predictions = db.collection<PredictionDoc>('predictions');
+  const chatMessages = db.collection<ChatMessageDoc>('chat_messages');
+  const inningsSummaries = db.collection<{
+    matchId: string;
+    cycle: number;
+    innings: number;
+    summary: Omit<InningsSummary, 'innings'>;
+    createdAt: number;
+  }>('innings_summaries');
+  const counters = db.collection<{ _id: string; seq: number }>('counters');
 
-  // Ensure indexes
   await Promise.all([
     users.createIndex({ email: 1 }, { unique: true }),
     users.createIndex({ id: 1 }, { unique: true }),
@@ -74,7 +89,6 @@ async function createMongoStore(
     inningsSummaries.createIndex({ matchId: 1, cycle: 1, innings: 1 }, { unique: true }),
   ]);
 
-  // Seed default demo match & admin user idempotently
   const now = Date.now();
   await matches.updateOne(
     { id: 'demo' },
@@ -111,6 +125,9 @@ async function createMongoStore(
           passwordHash: bcrypt.hashSync('admin123', 8),
           name: 'Match Admin',
           role: 'admin',
+          avatar: null,
+          googleId: null,
+          provider: 'local',
           createdAt: now,
         },
       },
@@ -118,7 +135,6 @@ async function createMongoStore(
     );
   }
 
-  // Ensure ball counter is at least max existing seq for demo
   const maxDemoBall = await balls.find({ matchId: 'demo' }).sort({ seq: -1 }).limit(1).toArray();
   const maxSeq = maxDemoBall[0]?.seq || 0;
   if (maxSeq > 0) {
@@ -129,16 +145,16 @@ async function createMongoStore(
     );
   }
 
-  async function nextCounter(key) {
+  async function nextCounter(key: string): Promise<number> {
     const res = await counters.findOneAndUpdate(
       { _id: key },
       { $inc: { seq: 1 } },
       { upsert: true, returnDocument: 'after' }
     );
-    return res.seq;
+    return res!.seq;
   }
 
-  function stripId(doc) {
+  function stripId<T extends Record<string, any>>(doc: T | null): Omit<T, '_id'> | null {
     if (!doc) return null;
     const { _id, ...rest } = doc;
     return rest;
@@ -152,10 +168,9 @@ async function createMongoStore(
       await client.close();
     },
 
-    // --- Users ---
     async findUserByEmail(email) {
       const doc = await users.findOne({ email });
-      return stripId(doc);
+      return stripId(doc) as UserDoc | null;
     },
 
     async createUser(userDoc) {
@@ -163,8 +178,8 @@ async function createMongoStore(
         await users.insertOne({ ...userDoc });
         return { ...userDoc };
       } catch (err) {
-        if (err.code === 11000) {
-          const dup = new Error('Email is already registered');
+        if ((err as { code?: number }).code === 11000) {
+          const dup = new Error('Email is already registered') as Error & { code?: string };
           dup.code = 'DUPLICATE';
           throw dup;
         }
@@ -175,13 +190,12 @@ async function createMongoStore(
     async updateUser(id, patch) {
       await users.updateOne({ id }, { $set: patch });
       const doc = await users.findOne({ id });
-      return stripId(doc);
+      return stripId(doc) as UserDoc | null;
     },
 
-    // --- Matches ---
     async getMatch(matchId) {
       const doc = await matches.findOne({ id: matchId });
-      return stripId(doc);
+      return stripId(doc) as MatchDoc | null;
     },
 
     async listMatchIds() {
@@ -196,7 +210,6 @@ async function createMongoStore(
       await matches.updateOne({ id: matchId }, { $set: patch });
     },
 
-    // --- Balls ---
     async getMaxSeq(matchId) {
       const docs = await balls
         .find({ matchId }, { projection: { _id: 0, seq: 1 } })
@@ -211,56 +224,35 @@ async function createMongoStore(
     },
 
     async insertBall(ballDoc) {
-      const doc = { ...ballDoc, id: ballDoc.seq };
-      await balls.insertOne(doc);
-      return stripId(doc);
+      const doc: BallDoc = { ...ballDoc, id: ballDoc.seq };
+      await balls.insertOne({ ...doc });
+      return doc;
     },
 
     async getBallsSince(matchId, since) {
-      const docs = await balls
+      return balls
         .find({ matchId, seq: { $gt: since } }, { projection: { _id: 0 } })
         .sort({ seq: 1 })
         .toArray();
-      return docs;
     },
 
     async getRecentBalls(matchId, cycle, innings, limit = 12) {
-      const docs = await balls
+      return balls
         .find({ matchId, cycle, innings }, { projection: { _id: 0 } })
         .sort({ seq: -1 })
         .limit(limit)
         .toArray();
-      return docs;
     },
 
     async getInningsBalls(matchId, cycle, innings) {
-      const docs = await balls
-        .find(
-          { matchId, cycle, innings },
-          {
-            projection: {
-              _id: 0,
-              batsman: 1,
-              nonStriker: 1,
-              bowler: 1,
-              batRuns: 1,
-              legalBall: 1,
-              isWicket: 1,
-              dismissedPlayer: 1,
-              over: 1,
-              totalRuns: 1,
-              totalWickets: 1,
-              totalLegalBalls: 1,
-            },
-          }
-        )
+      return balls
+        .find({ matchId, cycle, innings }, { projection: { _id: 0 } })
         .sort({ seq: 1 })
         .toArray();
-      return docs;
     },
 
     async getCycleBalls(matchId, cycle, inningsOverride = null) {
-      const filter = { matchId, cycle };
+      const filter: Record<string, any> = { matchId, cycle };
       if (inningsOverride !== null && inningsOverride !== undefined) {
         filter.innings = inningsOverride;
       }
@@ -277,7 +269,7 @@ async function createMongoStore(
 
     async getOverRuns(matchId, cycle, innings, over) {
       const agg = await balls
-        .aggregate([
+        .aggregate<{ total: number }>([
           { $match: { matchId, cycle, innings, over } },
           { $group: { _id: null, total: { $sum: '$runs' } } },
         ])
@@ -289,10 +281,9 @@ async function createMongoStore(
       await balls.updateOne({ matchId, seq }, { $set: { commentary } });
     },
 
-    // --- Predictions ---
     async createPrediction(predDoc) {
       const id = await nextCounter(`pred:${predDoc.matchId}`);
-      const doc = {
+      const doc: PredictionDoc = {
         id,
         userId: predDoc.userId,
         matchId: predDoc.matchId,
@@ -308,8 +299,10 @@ async function createMongoStore(
         await predictions.insertOne({ ...doc });
         return doc;
       } catch (err) {
-        if (err.code === 11000) {
-          const dup = new Error('You have already submitted a prediction for this over');
+        if ((err as { code?: number }).code === 11000) {
+          const dup = new Error('You have already submitted a prediction for this over') as Error & {
+            code?: string;
+          };
           dup.code = 'DUPLICATE';
           throw dup;
         }
@@ -339,12 +332,13 @@ async function createMongoStore(
     },
 
     async getPendingPredictionsForOver(matchId, cycle, innings, over) {
-      return predictions
+      const docs = await predictions
         .find(
           { matchId, cycle, innings, over, scored: false },
           { projection: { _id: 0, id: 1, userId: 1, bucket: 1 } }
         )
         .toArray();
+      return docs as Array<{ id: number; userId: string; bucket: Bucket }>;
     },
 
     async scorePrediction(id, points) {
@@ -353,7 +347,7 @@ async function createMongoStore(
 
     async getLeaderboard(matchId) {
       return predictions
-        .aggregate([
+        .aggregate<LeaderboardEntry>([
           { $match: { matchId } },
           {
             $group: {
@@ -397,7 +391,6 @@ async function createMongoStore(
         .toArray();
     },
 
-    // --- Chat ---
     async getRecentChatMessages(matchId, limit = 50) {
       const docs = await chatMessages
         .find({ matchId }, { projection: { _id: 0 } })
@@ -409,12 +402,11 @@ async function createMongoStore(
 
     async createChatMessage(msgDoc) {
       const id = await nextCounter(`chat:${msgDoc.matchId}`);
-      const doc = { id, ...msgDoc };
+      const doc: ChatMessageDoc = { id, ...msgDoc };
       await chatMessages.insertOne({ ...doc });
       return doc;
     },
 
-    // --- Innings Summaries ---
     async upsertInningsSummary({ matchId, cycle, innings, summary, createdAt }) {
       await inningsSummaries.updateOne(
         { matchId, cycle, innings },
@@ -432,5 +424,3 @@ async function createMongoStore(
     },
   };
 }
-
-module.exports = { createMongoStore };

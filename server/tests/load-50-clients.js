@@ -1,9 +1,10 @@
 const assert = require('node:assert/strict');
 const { WebSocket } = require('ws');
-const { createServerApp } = require('../app');
+const { createServerApp } = require('../../dist-server/server/app');
+const { createSqliteStore } = require('../../dist-server/server/sqliteStore');
 
 async function runLoadTest() {
-  const ctx = createServerApp({ dbPath: ':memory:', disableAsyncAI: true });
+  const ctx = createServerApp({ store: createSqliteStore(':memory:'), disableAsyncAI: true });
   await new Promise((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
   const { port } = ctx.server.address();
   const wsUrl = `ws://127.0.0.1:${port}/ws?matchId=demo`;

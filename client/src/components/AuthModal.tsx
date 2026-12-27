@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Lock, Mail, ShieldCheck, User, X } from 'lucide-react';
+import type { AuthFormState } from '../types';
 
 function GoogleLogo() {
   return (
@@ -24,6 +25,20 @@ function GoogleLogo() {
   );
 }
 
+interface AuthModalProps {
+  open: boolean;
+  mode: 'login' | 'signup';
+  form: AuthFormState;
+  error: string;
+  busy: boolean;
+  googleClientId: string | null;
+  onGoogleCredential: (credential: string) => void;
+  onChangeMode: (mode: 'login' | 'signup') => void;
+  onChangeForm: (form: AuthFormState) => void;
+  onSubmit: (e: React.FormEvent) => void;
+  onClose: () => void;
+}
+
 export default function AuthModal({
   open,
   mode,
@@ -36,30 +51,28 @@ export default function AuthModal({
   onChangeForm,
   onSubmit,
   onClose,
-}) {
+}: AuthModalProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [showSetupHint, setShowSetupHint] = useState(false);
   const [gsiReady, setGsiReady] = useState(false);
   const [localError, setLocalError] = useState('');
-  const googleBtnRef = useRef(null);
+  const googleBtnRef = useRef<HTMLDivElement>(null);
   const credentialHandlerRef = useRef(onGoogleCredential);
-  const initializedClientIdRef = useRef(null);
+  const initializedClientIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     credentialHandlerRef.current = onGoogleCredential;
   }, [onGoogleCredential]);
 
-  // Close on Escape key
   useEffect(() => {
     if (!open) return undefined;
-    const onKey = (e) => {
+    const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  // Reset transient state when modal closes/toggles
   useEffect(() => {
     if (!open) {
       setShowPassword(false);
@@ -68,12 +81,11 @@ export default function AuthModal({
     }
   }, [open]);
 
-  // Initialize and render official Google Identity Services button when configured
   useEffect(() => {
     if (!open || !googleClientId) return undefined;
 
     let cancelled = false;
-    let pollTimer = null;
+    let pollTimer: number | null = null;
 
     function mountButton() {
       if (cancelled || !googleBtnRef.current) return false;
@@ -88,7 +100,7 @@ export default function AuthModal({
           auto_select: false,
           cancel_on_tap_outside: true,
           use_fedcm_for_prompt: false,
-          callback: (response) => {
+          callback: (response: { credential?: string }) => {
             if (response?.credential) {
               setLocalError('');
               credentialHandlerRef.current?.(response.credential);
@@ -117,10 +129,10 @@ export default function AuthModal({
 
     if (!mountButton()) {
       let attempts = 0;
-      pollTimer = setInterval(() => {
+      pollTimer = window.setInterval(() => {
         attempts += 1;
         if (mountButton() || attempts > 30) {
-          clearInterval(pollTimer);
+          if (pollTimer) window.clearInterval(pollTimer);
           if (attempts > 30 && !cancelled) {
             setLocalError(
               'Google Sign-In script was blocked or failed to load (Brave Shields or an ad blocker may be blocking accounts.google.com).'
@@ -132,7 +144,7 @@ export default function AuthModal({
 
     return () => {
       cancelled = true;
-      if (pollTimer) clearInterval(pollTimer);
+      if (pollTimer) window.clearInterval(pollTimer);
     };
   }, [open, googleClientId, mode]);
 
@@ -197,14 +209,11 @@ export default function AuthModal({
           </button>
         </div>
 
-        {/* Google Auth */}
         <div className="auth-google-wrap">
           {googleClientId ? (
             <>
               <div ref={googleBtnRef} className="auth-gsi-container" />
-              {!gsiReady && (
-                <div className="skeleton" style={{ height: 42, borderRadius: 8 }} />
-              )}
+              {!gsiReady && <div className="skeleton" style={{ height: 42, borderRadius: 8 }} />}
             </>
           ) : (
             <button
@@ -222,9 +231,8 @@ export default function AuthModal({
         {showSetupHint && !googleClientId && (
           <div className="alert auth-setup-hint" role="status">
             <strong>Google OAuth setup needed:</strong> Create an{' '}
-            <em>OAuth 2.0 Client ID (Web application)</em> in Google Cloud Console with origin{' '}
-            <code>http://localhost:3001</code>, add <code>GOOGLE_CLIENT_ID=...</code> to{' '}
-            <code>.env</code>, and restart the server.
+            <em>OAuth 2.0 Client ID (Web application)</em> in Google Cloud Console, add{' '}
+            <code>GOOGLE_CLIENT_ID=...</code> to your environment variables, and redeploy/restart.
           </div>
         )}
 

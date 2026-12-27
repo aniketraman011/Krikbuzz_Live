@@ -10,74 +10,83 @@ import Sidebar from './components/Sidebar';
 import BottomNav from './components/BottomNav';
 import AuthModal from './components/AuthModal';
 import { apiUrl, wsUrl as buildWsUrl } from './utils/config';
+import type {
+  AuthFormState,
+  Ball,
+  Bucket,
+  ChatMessage,
+  LeaderboardEntry,
+  MatchState,
+  MatchStats,
+  Prediction,
+  TabId,
+  User,
+  WsStatus,
+} from './types';
 
 const MATCH_ID = 'demo';
 
 export default function App() {
-  const [match, setMatch] = useState(null);
-  const [stats, setStats] = useState(null);
-  const [balls, setBalls] = useState([]);
+  const [match, setMatch] = useState<MatchState | null>(null);
+  const [stats, setStats] = useState<MatchStats | null>(null);
+  const [balls, setBalls] = useState<Ball[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [wsStatus, setWsStatus] = useState('connecting');
-  const [activeTab, setActiveTab] = useState('commentary');
+  const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
+  const [activeTab, setActiveTab] = useState<TabId>('commentary');
+  const [serverMode, setServerMode] = useState<'realtime' | 'serverless'>('realtime');
 
-  // Auth
-  const [token, setToken] = useState(() => localStorage.getItem('kb_token') || '');
-  const [user, setUser] = useState(() => {
+  const [token, setToken] = useState<string>(() => localStorage.getItem('kb_token') || '');
+  const [user, setUser] = useState<User | null>(() => {
     try {
-      return JSON.parse(localStorage.getItem('kb_user') || 'null');
+      return JSON.parse(localStorage.getItem('kb_user') || 'null') as User | null;
     } catch {
       return null;
     }
   });
   const [authModal, setAuthModal] = useState(false);
-  const [authMode, setAuthMode] = useState('login');
-  const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' });
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [authForm, setAuthForm] = useState<AuthFormState>({ name: '', email: '', password: '' });
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
-  const [googleClientId, setGoogleClientId] = useState(null);
+  const [googleClientId, setGoogleClientId] = useState<string | null>(null);
 
-  // Predictions & Leaderboard
-  const [selectedBucket, setSelectedBucket] = useState('6-10');
-  const [myPredictions, setMyPredictions] = useState([]);
-  const [leaderboard, setLeaderboard] = useState([]);
+  const [selectedBucket, setSelectedBucket] = useState<Bucket>('6-10');
+  const [myPredictions, setMyPredictions] = useState<Prediction[]>([]);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [predFeedback, setPredFeedback] = useState({ type: '', text: '' });
   const [predSubmitting, setPredSubmitting] = useState(false);
 
-  // Chat + rate-limit quota indicator (5 msg / 10s)
-  const [chatMessages, setChatMessages] = useState([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatText, setChatText] = useState('');
   const [chatError, setChatError] = useState('');
   const [chatSending, setChatSending] = useState(false);
-  const [recentChatTimestamps, setRecentChatTimestamps] = useState([]);
+  const [recentChatTimestamps, setRecentChatTimestamps] = useState<number[]>([]);
 
-  // Ask the Match + Voice
   const [askQuestion, setAskQuestion] = useState('');
   const [askAnswer, setAskAnswer] = useState('');
   const [askError, setAskError] = useState('');
   const [askLoading, setAskLoading] = useState(false);
   const [listening, setListening] = useState(false);
 
-  // Wicket notifications
   const [notifyEnabled, setNotifyEnabled] = useState(false);
 
   const lastSeqRef = useRef(0);
-  const wsRef = useRef(null);
-  const reconnectTimerRef = useRef(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
 
-  const authHeaders = useMemo(
+  const authHeaders = useMemo<Record<string, string>>(
     () => (token ? { Authorization: `Bearer ${token}` } : {}),
     [token]
   );
 
   useEffect(() => {
     if (recentChatTimestamps.length === 0) return undefined;
-    const timer = setInterval(() => {
+    const timer = window.setInterval(() => {
       const now = Date.now();
       setRecentChatTimestamps((prev) => prev.filter((ts) => now - ts < 10_000));
     }, 1000);
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, [recentChatTimestamps.length]);
 
   const remainingChatQuota = Math.max(0, 5 - recentChatTimestamps.length);
@@ -86,7 +95,7 @@ export default function App() {
     try {
       const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}`));
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as { match?: MatchState; stats?: MatchStats };
         if (data.match) setMatch(data.match);
         if (data.stats) setStats(data.stats);
       }
@@ -95,33 +104,129 @@ export default function App() {
     }
   }, []);
 
+  const fetchLeaderboard = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}/leaderboard`));
+      if (res.ok) {
+        const data = (await res.json()) as { leaderboard?: LeaderboardEntry[] };
+        setLeaderboard(data.leaderboard || []);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const fetchChat = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}/chat`));
+      if (res.ok) {
+        const data = (await res.json()) as { messages?: ChatMessage[] };
+        setChatMessages(data.messages || []);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const fetchMyPredictions = useCallback(async () => {
+    if (!token) {
+      setMyPredictions([]);
+      return;
+    }
+    try {
+      const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}/predictions`), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { predictions?: Prediction[] };
+        setMyPredictions(data.predictions || []);
+      }
+    } catch {
+      // ignore
+    }
+  }, [token]);
+
+  const applyIncomingBall = useCallback(
+    (msg: Ball) => {
+      if (msg.seq <= lastSeqRef.current) return;
+      lastSeqRef.current = msg.seq;
+
+      setBalls((prev) => {
+        if (prev.some((b) => b.seq === msg.seq)) return prev;
+        return [msg, ...prev].slice(0, 80);
+      });
+      setMatch((prev) =>
+        prev
+          ? {
+              ...prev,
+              runs: msg.totalRuns,
+              wickets: msg.totalWickets,
+              legalBalls: msg.totalLegalBalls,
+              overs: msg.overs,
+              runRate: msg.runRate,
+              currentInnings: msg.innings,
+              startedOver: msg.over,
+              nextPredictableOver: Math.min(prev.oversLimit || 20, msg.over + 1),
+              lastSeq: msg.seq,
+              latestBall: msg,
+              recentBalls: [...(prev.recentBalls || []), msg].slice(-12),
+            }
+          : prev
+      );
+
+      if (
+        msg.isWicket &&
+        notifyEnabled &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        new Notification('WICKET! Krikbuzz Live', {
+          body: `${msg.dismissedPlayer || msg.batsman} is out (${msg.wicketType})! Score: ${msg.totalRuns}/${msg.totalWickets} (${msg.overs} ov)`,
+        });
+      }
+    },
+    [notifyEnabled]
+  );
+
   const fetchInitialData = useCallback(async (attempt = 0) => {
     try {
       setLoadError('');
-      const [matchRes, lbRes, chatRes] = await Promise.all([
+      const [healthRes, matchRes, lbRes, chatRes] = await Promise.all([
+        fetch(apiUrl('/api/health')).catch(() => null),
         fetch(apiUrl(`/api/matches/${MATCH_ID}`)),
         fetch(apiUrl(`/api/matches/${MATCH_ID}/leaderboard`)),
         fetch(apiUrl(`/api/matches/${MATCH_ID}/chat`)),
       ]);
 
+      if (healthRes && healthRes.ok) {
+        const healthData = (await healthRes.json()) as { mode?: string };
+        if (healthData.mode === 'serverless') {
+          setServerMode('serverless');
+        }
+      }
+
       if (matchRes.status === 404) {
-        throw new Error(
-          'Backend API endpoint (/api/matches/demo) not found. If deployed on Vercel, deploy the Node server (e.g. Render) and set VITE_API_URL in Vercel Environment Variables.'
-        );
+        throw new Error('Backend API endpoint (/api/matches/demo) not found.');
       }
 
       if (!matchRes.ok) {
         throw new Error('RETRYABLE');
       }
 
-      const matchData = await matchRes.json();
-      const lbData = lbRes.ok ? await lbRes.json() : { leaderboard: [] };
-      const chatData = chatRes.ok ? await chatRes.json() : { messages: [] };
+      const matchData = (await matchRes.json()) as { match: MatchState; stats: MatchStats };
+      const lbData = lbRes.ok
+        ? ((await lbRes.json()) as { leaderboard?: LeaderboardEntry[] })
+        : { leaderboard: [] };
+      const chatData = chatRes.ok
+        ? ((await chatRes.json()) as { messages?: ChatMessage[] })
+        : { messages: [] };
 
       const lastSeq = matchData.match?.lastSeq || 0;
       const startSince = Math.max(0, lastSeq - 60);
       const ballsRes = await fetch(apiUrl(`/api/matches/${MATCH_ID}/balls?since=${startSince}`));
-      const ballsData = ballsRes.ok ? await ballsRes.json() : { balls: [] };
+      const ballsData = ballsRes.ok
+        ? ((await ballsRes.json()) as { balls?: Ball[] })
+        : { balls: [] };
 
       setMatch(matchData.match);
       setStats(matchData.stats || null);
@@ -136,46 +241,17 @@ export default function App() {
       setChatMessages(chatData.messages || []);
       setLoading(false);
     } catch (err) {
-      if (attempt < 2 && err?.message === 'RETRYABLE') {
-        setTimeout(() => fetchInitialData(attempt + 1), 800 * (attempt + 1));
+      const msg = (err as Error)?.message;
+      if (attempt < 2 && msg === 'RETRYABLE') {
+        window.setTimeout(() => fetchInitialData(attempt + 1), 800 * (attempt + 1));
         return;
       }
       setLoadError(
-        err?.message && err.message !== 'RETRYABLE'
-          ? err.message
+        msg && msg !== 'RETRYABLE'
+          ? msg
           : 'Could not connect to the match feed. Please check your connection and retry.'
       );
       setLoading(false);
-    }
-  }, []);
-
-  const fetchMyPredictions = useCallback(async () => {
-    if (!token) {
-      setMyPredictions([]);
-      return;
-    }
-    try {
-      const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}/predictions`), {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setMyPredictions(data.predictions || []);
-      }
-    } catch {
-      // ignore
-    }
-  }, [token]);
-
-  const fetchLeaderboard = useCallback(async () => {
-    try {
-      const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}/leaderboard`));
-      if (res.ok) {
-        const data = await res.json();
-        setLeaderboard(data.leaderboard || []);
-      }
-    } catch {
-      // ignore
     }
   }, []);
 
@@ -186,7 +262,7 @@ export default function App() {
   useEffect(() => {
     fetch(apiUrl('/api/auth/config'))
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
+      .then((d: { googleClientId?: string } | null) => {
         if (d?.googleClientId) setGoogleClientId(d.googleClientId);
       })
       .catch(() => {});
@@ -196,17 +272,61 @@ export default function App() {
     fetchMyPredictions();
   }, [fetchMyPredictions]);
 
+  // WebSocket on persistent Node hosts; seamless 2.5s since=<seq> live sync on Vercel serverless
   useEffect(() => {
+    if (loading) return undefined;
+
     let unmounted = false;
+    let pollTimer: number | null = null;
+
+    function startPolling() {
+      if (unmounted || pollTimer) return;
+      setWsStatus('live');
+      pollTimer = window.setInterval(async () => {
+        if (unmounted) return;
+        try {
+          const ballsRes = await fetch(
+            apiUrl(`/api/matches/${MATCH_ID}/balls?since=${lastSeqRef.current}`)
+          );
+          if (ballsRes.ok) {
+            const data = (await ballsRes.json()) as { balls?: Ball[] };
+            const incoming = data.balls || [];
+            if (incoming.length > 0) {
+              for (const b of incoming) {
+                applyIncomingBall(b);
+              }
+              refreshMatchAndStats();
+              fetchLeaderboard();
+              fetchMyPredictions();
+            }
+            setWsStatus('live');
+          } else {
+            setWsStatus('reconnecting');
+          }
+          fetchChat();
+        } catch {
+          setWsStatus('reconnecting');
+        }
+      }, 2500);
+    }
+
+    if (serverMode === 'serverless') {
+      startPolling();
+      return () => {
+        unmounted = true;
+        if (pollTimer) window.clearInterval(pollTimer);
+      };
+    }
+
     let attempt = 0;
 
     function connect() {
       if (unmounted) return;
       const since = lastSeqRef.current;
-      const wsUrl = buildWsUrl(`/ws?matchId=${MATCH_ID}&since=${since}`);
+      const url = buildWsUrl(`/ws?matchId=${MATCH_ID}&since=${since}`);
       setWsStatus(attempt === 0 ? 'connecting' : 'reconnecting');
 
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(url);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -215,7 +335,7 @@ export default function App() {
       };
 
       ws.onmessage = (evt) => {
-        let msg;
+        let msg: any;
         try {
           msg = JSON.parse(evt.data);
         } catch {
@@ -223,40 +343,7 @@ export default function App() {
         }
 
         if (msg.type === 'ball') {
-          if (msg.seq <= lastSeqRef.current) return;
-          lastSeqRef.current = msg.seq;
-
-          setBalls((prev) => [msg, ...prev].slice(0, 80));
-          setMatch((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  runs: msg.totalRuns,
-                  wickets: msg.totalWickets,
-                  legalBalls: msg.totalLegalBalls,
-                  overs: msg.overs,
-                  runRate: msg.runRate,
-                  currentInnings: msg.innings,
-                  startedOver: msg.over,
-                  nextPredictableOver: Math.min(prev.oversLimit || 20, msg.over + 1),
-                  lastSeq: msg.seq,
-                  latestBall: msg,
-                  recentBalls: [...(prev.recentBalls || []), msg].slice(-12),
-                }
-              : prev
-          );
-
-          if (
-            msg.isWicket &&
-            notifyEnabled &&
-            'Notification' in window &&
-            Notification.permission === 'granted'
-          ) {
-            new Notification('WICKET! Krikbuzz Live', {
-              body: `${msg.dismissedPlayer || msg.batsman} is out (${msg.wicketType})! Score: ${msg.totalRuns}/${msg.totalWickets} (${msg.overs} ov)`,
-            });
-          }
-
+          applyIncomingBall(msg as Ball);
           refreshMatchAndStats();
         } else if (msg.type === 'ball_commentary') {
           setBalls((prev) =>
@@ -265,7 +352,7 @@ export default function App() {
         } else if (msg.type === 'chat') {
           setChatMessages((prev) => {
             if (prev.some((m) => m.id === msg.message.id)) return prev;
-            return [...prev, msg.message].slice(-60);
+            return [...prev, msg.message as ChatMessage].slice(-60);
           });
         } else if (msg.type === 'prediction_scored') {
           fetchLeaderboard();
@@ -284,10 +371,13 @@ export default function App() {
 
       ws.onclose = () => {
         if (unmounted) return;
-        setWsStatus('reconnecting');
         attempt += 1;
-        const delay = Math.min(5000, 700 * attempt);
-        reconnectTimerRef.current = setTimeout(connect, delay);
+        if (attempt >= 2) {
+          startPolling();
+          return;
+        }
+        setWsStatus('reconnecting');
+        reconnectTimerRef.current = window.setTimeout(connect, 1000);
       };
 
       ws.onerror = () => {
@@ -299,12 +389,21 @@ export default function App() {
 
     return () => {
       unmounted = true;
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (pollTimer) window.clearInterval(pollTimer);
       if (wsRef.current) wsRef.current.close();
     };
-  }, [fetchLeaderboard, fetchMyPredictions, notifyEnabled, refreshMatchAndStats]);
+  }, [
+    loading,
+    serverMode,
+    applyIncomingBall,
+    fetchLeaderboard,
+    fetchMyPredictions,
+    fetchChat,
+    refreshMatchAndStats,
+  ]);
 
-  async function handleAuthSubmit(e) {
+  async function handleAuthSubmit(e: React.FormEvent) {
     e.preventDefault();
     setAuthError('');
     setAuthBusy(true);
@@ -329,13 +428,13 @@ export default function App() {
       setAuthModal(false);
       setAuthForm({ name: '', email: '', password: '' });
     } catch (err) {
-      setAuthError(err.message);
+      setAuthError((err as Error).message);
     } finally {
       setAuthBusy(false);
     }
   }
 
-  const handleGoogleCredential = useCallback(async (credential) => {
+  const handleGoogleCredential = useCallback(async (credential: string) => {
     setAuthError('');
     setAuthBusy(true);
     try {
@@ -354,7 +453,7 @@ export default function App() {
       setAuthModal(false);
       setAuthForm({ name: '', email: '', password: '' });
     } catch (err) {
-      setAuthError(err.message);
+      setAuthError((err as Error).message);
     } finally {
       setAuthBusy(false);
     }
@@ -368,7 +467,7 @@ export default function App() {
     setMyPredictions([]);
   }
 
-  async function handlePredict(e) {
+  async function handlePredict(e: React.FormEvent) {
     e.preventDefault();
     setPredFeedback({ type: '', text: '' });
     if (!token) {
@@ -404,13 +503,13 @@ export default function App() {
       });
       fetchMyPredictions();
     } catch (err) {
-      setPredFeedback({ type: 'error', text: err.message });
+      setPredFeedback({ type: 'error', text: (err as Error).message });
     } finally {
       setPredSubmitting(false);
     }
   }
 
-  async function handleChatSend(e) {
+  async function handleChatSend(e: React.FormEvent) {
     e.preventDefault();
     setChatError('');
     if (!token) {
@@ -431,23 +530,32 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) {
         if (res.status === 422) {
-          throw new Error('Your message was blocked by AI moderation for violating community guidelines.');
+          throw new Error(
+            'Your message was blocked by AI moderation for violating community guidelines.'
+          );
         }
         if (res.status === 429) {
-          throw new Error('You are sending messages too quickly. Please wait a few seconds (limit: 5 messages per 10s).');
+          throw new Error(
+            'You are sending messages too quickly. Please wait a few seconds (limit: 5 messages per 10s).'
+          );
         }
         throw new Error(data.error || 'Could not send message. Please try again.');
       }
       setChatText('');
       setRecentChatTimestamps((prev) => [...prev, Date.now()]);
+      if (data.message) {
+        setChatMessages((prev) =>
+          prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message].slice(-60)
+        );
+      }
     } catch (err) {
-      setChatError(err.message);
+      setChatError((err as Error).message);
     } finally {
       setChatSending(false);
     }
   }
 
-  async function handleAskSubmit(e, overrideQuestion) {
+  async function handleAskSubmit(e: React.FormEvent | null, overrideQuestion?: string) {
     if (e) e.preventDefault();
     const q = (overrideQuestion ?? askQuestion).trim();
     if (!q) return;
@@ -480,7 +588,7 @@ export default function App() {
     recognition.lang = 'en-IN';
     recognition.interimResults = false;
     setListening(true);
-    recognition.onresult = (event) => {
+    recognition.onresult = (event: any) => {
       const transcript = event.results[0][0].transcript;
       setAskQuestion(transcript);
       handleAskSubmit(null, transcript);
@@ -502,11 +610,17 @@ export default function App() {
 
   async function handleAdminSimulate() {
     if (!token) return;
-    await fetch(apiUrl(`/api/matches/${MATCH_ID}/simulate`), {
+    const res = await fetch(apiUrl(`/api/matches/${MATCH_ID}/simulate`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({}),
     });
+    if (res.ok && serverMode === 'serverless') {
+      const data = await res.json();
+      if (data.ball) applyIncomingBall(data.ball);
+      if (data.match) setMatch(data.match);
+      refreshMatchAndStats();
+    }
   }
 
   if (loading) {
@@ -525,7 +639,7 @@ export default function App() {
         <div className="card alert alert-error" style={{ marginTop: 24 }} role="alert">
           {loadError}
           <div style={{ marginTop: 12 }}>
-            <button type="button" className="btn btn-primary" onClick={fetchInitialData}>
+            <button type="button" className="btn btn-primary" onClick={() => fetchInitialData(0)}>
               Retry
             </button>
           </div>

@@ -1,11 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Pause, Play, Sparkles } from 'lucide-react';
 import { formatBallBadge, getBallPillClass } from '../utils/ballFormat';
+import type { Ball, WsStatus } from '../types';
 
-export default function CommentaryFeed({ balls, lastSeq, wsStatus }) {
+interface CommentaryFeedProps {
+  balls: Ball[];
+  lastSeq?: number;
+  wsStatus: WsStatus;
+}
+
+export default function CommentaryFeed({ balls, lastSeq, wsStatus }: CommentaryFeedProps) {
   const [paused, setPaused] = useState(false);
-  const [frozenBalls, setFrozenBalls] = useState(balls);
-  const listRef = useRef(null);
+  const [frozenBalls, setFrozenBalls] = useState<Ball[]>(balls);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!paused) {

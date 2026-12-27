@@ -1,8 +1,9 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { WebSocket } = require('ws');
-const { createServerApp } = require('../app');
-const { scorePredictionBucket, getBucketForRuns } = require('../cricket');
+const { createServerApp } = require('../../dist-server/server/app');
+const { createSqliteStore } = require('../../dist-server/server/sqliteStore');
+const { scorePredictionBucket, getBucketForRuns } = require('../../dist-server/server/cricket');
 
 describe('Krikbuzz Live Contract & Unit Tests', () => {
   let ctx;
@@ -12,7 +13,8 @@ describe('Krikbuzz Live Contract & Unit Tests', () => {
   let adminToken;
 
   before(async () => {
-    ctx = createServerApp({ dbPath: ':memory:', disableAsyncAI: true });
+    const store = createSqliteStore(':memory:');
+    ctx = createServerApp({ store, disableAsyncAI: true });
     await new Promise((resolve) => {
       ctx.server.listen(0, '127.0.0.1', () => {
         const { port } = ctx.server.address();
@@ -229,7 +231,7 @@ describe('Krikbuzz Live Contract & Unit Tests', () => {
 
     // Separate app instance with injectable Google token verifier
     const gCtx = createServerApp({
-      dbPath: ':memory:',
+      store: createSqliteStore(':memory:'),
       disableAsyncAI: true,
       googleClientId: 'test-client-id.apps.googleusercontent.com',
       verifyGoogleToken: async (token) => {
@@ -290,6 +292,31 @@ describe('Krikbuzz Live Contract & Unit Tests', () => {
       assert.equal(pwRes.status, 401);
     } finally {
       await gCtx.close();
+    }
+  });
+
+  it('Serverless auto-tick mode advances demo match with inline commentary on read', async () => {
+    const sStore = createSqliteStore(':memory:');
+    // Set updatedAt in the past so auto-tick triggers immediately
+    await sStore.updateMatch('demo', { updatedAt: Date.now() - 5000 });
+    const sCtx = createServerApp({
+      store: sStore,
+      serverlessAutoTick: true,
+      simulatorIntervalMs: 2000,
+      disableAsyncAI: true,
+      skipStatic: true,
+    });
+    await new Promise((resolve) => sCtx.server.listen(0, '127.0.0.1', resolve));
+    const sBase = `http://127.0.0.1:${sCtx.server.address().port}`;
+    try {
+      const h = await (await fetch(`${sBase}/api/health`)).json();
+      assert.equal(h.mode, 'serverless');
+
+      const m = await (await fetch(`${sBase}/api/matches/demo`)).json();
+      assert.equal(m.match.lastSeq, 1);
+      assert.ok(m.match.latestBall.commentary);
+    } finally {
+      await sCtx.close();
     }
   });
 });

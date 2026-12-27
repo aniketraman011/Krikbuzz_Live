@@ -1,7 +1,13 @@
 import React from 'react';
 import { BarChart3, Trophy } from 'lucide-react';
+import type { LeaderboardEntry, MatchStats } from '../types';
 
-export default function Sidebar({ leaderboard, stats }) {
+interface SidebarProps {
+  leaderboard: LeaderboardEntry[];
+  stats: MatchStats | null;
+}
+
+export default function Sidebar({ leaderboard, stats }: SidebarProps) {
   const topBat = stats?.topScorers?.[0];
   const topBowl = stats?.topBowlers?.[0];
 

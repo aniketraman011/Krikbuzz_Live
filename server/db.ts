@@ -1,10 +1,14 @@
-const fs = require('node:fs');
-const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
-const bcrypt = require('bcryptjs');
-const crypto = require('node:crypto');
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 
-function createDatabase(dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'krikbuzz.db')) {
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { DatabaseSync } = require('node:sqlite');
+
+export function createDatabase(
+  dbPath: string = process.env.DB_PATH || path.join(process.cwd(), 'data', 'krikbuzz.db')
+) {
   if (dbPath !== ':memory:') {
     const dir = path.dirname(path.resolve(dbPath));
     fs.mkdirSync(dir, { recursive: true });
@@ -114,20 +118,22 @@ function createDatabase(dbPath = process.env.DB_PATH || path.join(__dirname, '..
     );
   `);
 
-  // Safely add Google auth columns on existing SQLite DBs created before this change
-  const userCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  const userCols = new Set(
+    (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
   if (!userCols.has('avatar')) db.exec('ALTER TABLE users ADD COLUMN avatar TEXT;');
   if (!userCols.has('google_id')) db.exec('ALTER TABLE users ADD COLUMN google_id TEXT;');
-  if (!userCols.has('provider')) db.exec("ALTER TABLE users ADD COLUMN provider TEXT NOT NULL DEFAULT 'local';");
+  if (!userCols.has('provider')) {
+    db.exec("ALTER TABLE users ADD COLUMN provider TEXT NOT NULL DEFAULT 'local';");
+  }
 
   seedDefaults(db);
   return db;
 }
 
-function seedDefaults(db) {
+function seedDefaults(db: any) {
   const now = Date.now();
 
-  // Seed demo match if not present
   const existingMatch = db.prepare('SELECT id FROM matches WHERE id = ?').get('demo');
   if (!existingMatch) {
     db.prepare(`
@@ -151,16 +157,13 @@ function seedDefaults(db) {
     );
   }
 
-  // Seed default admin account for testing/demo
   const adminEmail = 'admin@krikbuzz.live';
   const existingAdmin = db.prepare('SELECT id FROM users WHERE email = ?').get(adminEmail);
   if (!existingAdmin) {
     const hash = bcrypt.hashSync('admin123', 8);
     db.prepare(`
-      INSERT INTO users (id, email, password_hash, name, role, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(crypto.randomUUID(), adminEmail, hash, 'Match Admin', 'admin', now);
+      INSERT INTO users (id, email, password_hash, name, role, avatar, google_id, provider, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(crypto.randomUUID(), adminEmail, hash, 'Match Admin', 'admin', null, null, 'local', now);
   }
 }
-
-module.exports = { createDatabase };

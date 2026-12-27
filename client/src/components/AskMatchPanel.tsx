@@ -8,6 +8,17 @@ const SUGGESTIONS = [
   'How many extras have been scored?',
 ];
 
+interface AskMatchPanelProps {
+  question: string;
+  onChangeQuestion: (q: string) => void;
+  onSubmit: (e: React.FormEvent | null, overrideQuestion?: string) => void;
+  onVoiceAsk: () => void;
+  listening: boolean;
+  loading: boolean;
+  answer: string;
+  error: string;
+}
+
 export default function AskMatchPanel({
   question,
   onChangeQuestion,
@@ -17,7 +28,7 @@ export default function AskMatchPanel({
   loading,
   answer,
   error,
-}) {
+}: AskMatchPanelProps) {
   return (
     <section className="card" aria-label="Ask the Match AI">
       <div className="section-header">

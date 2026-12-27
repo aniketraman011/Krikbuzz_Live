@@ -2,28 +2,37 @@
   "name": "krikbuzz-live",
   "version": "1.0.0",
   "private": true,
-  "description": "Krikbuzz Live: Real-time cricket match centre with AI commentary, predictions, chat, and Q&A",
+  "description": "Krikbuzz Live: Real-time cricket match centre with AI commentary, predictions, chat, and Q&A (TypeScript + Vercel-ready)",
   "scripts": {
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
-    "dev:server": "node --watch server/index.js",
+    "dev:server": "npm run build:server && node dist-server/server/index.js",
     "dev:client": "npm --prefix client run dev",
-    "build": "npm --prefix client run build",
-    "start": "node server/index.js",
-    "test": "node --test server/tests/*.test.js",
-    "test:load": "node server/tests/load-50-clients.js"
+    "build:server": "tsc",
+    "build:client": "npm --prefix client run build",
+    "build": "npm run build:server && npm run build:client",
+    "start": "node dist-server/server/index.js",
+    "test": "npm run build:server && node --test server/tests/*.test.js",
+    "test:load": "npm run build:server && node server/tests/load-50-clients.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "google-auth-library": "^11.4.1",
+    "google-auth-library": "^10.5.0",
     "ioredis": "^5.4.2",
     "jsonwebtoken": "^9.0.2",
-    "mongodb": "^8.0.0",
+    "mongodb": "^7.0.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^25.0.3",
+    "@types/ws": "^8.18.1",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.9.3"
   }
 }

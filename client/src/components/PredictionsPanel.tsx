@@ -1,11 +1,23 @@
 import React from 'react';
 import { CheckCircle2, Clock, Lock } from 'lucide-react';
+import type { Bucket, MatchState, Prediction, User } from '../types';
 
-const BUCKETS = [
+const BUCKETS: Array<{ id: Bucket; label: string; desc: string }> = [
   { id: '0-5', label: '0–5 runs', desc: 'Tight / defensive over' },
   { id: '6-10', label: '6–10 runs', desc: 'Balanced scoring over' },
   { id: '11+', label: '11+ runs', desc: 'Big boundary over' },
 ];
+
+interface PredictionsPanelProps {
+  match: MatchState | null;
+  user: User | null;
+  selectedBucket: Bucket;
+  onSelectBucket: (bucket: Bucket) => void;
+  onSubmit: (e: React.FormEvent) => void;
+  myPredictions: Prediction[];
+  feedback: { type: string; text: string };
+  submitting: boolean;
+}
 
 export default function PredictionsPanel({
   match,
@@ -16,11 +28,11 @@ export default function PredictionsPanel({
   myPredictions,
   feedback,
   submitting,
-}) {
+}: PredictionsPanelProps) {
   const targetInnings = match?.currentInnings || 1;
   const targetOver = match?.nextPredictableOver || 1;
   const legalInCurrentOver = (match?.legalBalls || 0) % 6;
-  const ballsLeftUntilLock = match?.startedOver > 0 ? 6 - legalInCurrentOver : 0;
+  const ballsLeftUntilLock = match && match.startedOver > 0 ? 6 - legalInCurrentOver : 0;
 
   const existingForNext = myPredictions.find(
     (p) => p.innings === targetInnings && p.over === targetOver
@@ -133,8 +145,8 @@ export default function PredictionsPanel({
                 </td>
                 <td>
                   {p.scored ? (
-                    <span style={{ color: p.points > 0 ? 'var(--green)' : 'var(--text-muted)' }}>
-                      {p.points > 0 ? `+${p.points} pts` : '0 pts'}
+                    <span style={{ color: (p.points || 0) > 0 ? 'var(--green)' : 'var(--text-muted)' }}>
+                      {(p.points || 0) > 0 ? `+${p.points} pts` : '0 pts'}
                     </span>
                   ) : (
                     <span style={{ color: 'var(--gold)' }}>Pending</span>

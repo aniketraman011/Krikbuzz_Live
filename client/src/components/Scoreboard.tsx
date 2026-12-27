@@ -1,12 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import { formatBallBadge, getBallPillClass } from '../utils/ballFormat';
+import type { MatchState, MatchStats } from '../types';
 
-export default function Scoreboard({ match, stats }) {
+interface ScoreboardProps {
+  match: MatchState | null;
+  stats: MatchStats | null;
+}
+
+export default function Scoreboard({ match, stats }: ScoreboardProps) {
   const [eventFlash, setEventFlash] = useState('');
 
   useEffect(() => {
     const latest = match?.latestBall;
-    if (!latest) return;
+    if (!latest) return undefined;
     if (latest.isWicket) setEventFlash('event-wicket');
     else if (latest.batRuns === 6) setEventFlash('event-six');
     else if (latest.batRuns === 4) setEventFlash('event-four');
@@ -19,8 +25,7 @@ export default function Scoreboard({ match, stats }) {
   if (!match) return null;
 
   const oversLimit = match.oversLimit || 20;
-  const projectedScore =
-    match.runRate > 0 ? Math.round(match.runRate * oversLimit) : 0;
+  const projectedScore = match.runRate > 0 ? Math.round(match.runRate * oversLimit) : 0;
 
   const ballsRemaining = Math.max(0, oversLimit * 6 - (match.legalBalls || 0));
   const runsNeeded = match.target ? Math.max(0, match.target - match.runs) : null;
@@ -34,11 +39,11 @@ export default function Scoreboard({ match, stats }) {
   const nonStrikerName = latestBall?.nonStriker;
   const bowlerName = latestBall?.bowler;
 
-  const findBatter = (name) =>
+  const findBatter = (name: string) =>
     stats?.topScorers?.find((b) => b.name === name && b.innings === match.currentInnings) ||
     stats?.topScorers?.find((b) => b.name === name);
 
-  const findBowler = (name) =>
+  const findBowler = (name: string) =>
     stats?.topBowlers?.find((b) => b.name === name && b.innings === match.currentInnings) ||
     stats?.topBowlers?.find((b) => b.name === name);
 
@@ -54,7 +59,9 @@ export default function Scoreboard({ match, stats }) {
     <section className="card scoreboard" aria-label="Live Scoreboard" aria-live="polite">
       <div className="scoreboard-top">
         <div className="match-meta-row">
-          <span>{match.teamA} vs {match.teamB}</span>
+          <span>
+            {match.teamA} vs {match.teamB}
+          </span>
           <span className="tag">T20</span>
           <span className="tag tag-live">LIVE</span>
           <span className="tag">Innings {match.currentInnings}</span>
@@ -157,9 +164,7 @@ export default function Scoreboard({ match, stats }) {
       )}
 
       <div className="recent-row" aria-label="Recent deliveries">
-        <span className="recent-label">
-          Over {match.startedOver || 1} · Recent
-        </span>
+        <span className="recent-label">Over {match.startedOver || 1} · Recent</span>
         {recentBalls.length === 0 ? (
           <span className="meta-text">Waiting for first delivery...</span>
         ) : (

@@ -1,6 +1,19 @@
 import React, { useEffect, useRef } from 'react';
 import { Send, ShieldCheck } from 'lucide-react';
 import { getAvatarColor, getInitials } from '../utils/ballFormat';
+import type { ChatMessage, User, WsStatus } from '../types';
+
+interface FanChatProps {
+  messages: ChatMessage[];
+  user: User | null;
+  chatText: string;
+  onChangeText: (text: string) => void;
+  onSend: (e: React.FormEvent) => void;
+  sending: boolean;
+  error: string;
+  remainingQuota: number;
+  wsStatus: WsStatus;
+}
 
 export default function FanChat({
   messages,
@@ -12,8 +25,8 @@ export default function FanChat({
   error,
   remainingQuota,
   wsStatus,
-}) {
-  const listRef = useRef(null);
+}: FanChatProps) {
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (listRef.current) {
