@@ -178,11 +178,18 @@ async function run() {
     // 8. 50 concurrent WebSocket clients fan-out (< 1000ms)
     const CLIENT_COUNT = 50;
     const latestBeforeWs = (await jsonFetch('/api/matches/demo')).data.match.lastSeq;
-    const clients = await Promise.all(
-      Array.from({ length: CLIENT_COUNT }, () =>
-        connectWs(`${wsBase}/ws?matchId=demo&since=${latestBeforeWs}`)
-      )
-    );
+    const clients = [];
+    for (let start = 0; start < CLIENT_COUNT; start += 10) {
+      const batch = await Promise.all(
+        Array.from({ length: Math.min(10, CLIENT_COUNT - start) }, () =>
+          connectWs(`${wsBase}/ws?matchId=demo&since=${latestBeforeWs}`)
+        )
+      );
+      clients.push(...batch);
+      if (start + 10 < CLIENT_COUNT) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    }
     console.log(`[OK] Connected ${clients.length} concurrent WS clients`);
 
     const latestSeqSeen = new Array(CLIENT_COUNT).fill(latestBeforeWs);

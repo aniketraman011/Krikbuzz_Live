@@ -50,6 +50,7 @@ interface WsClient {
   matchId: string;
   replaying: boolean;
   buffer: Array<Record<string, unknown>>;
+  lastSentSeq: number;
   closed: boolean;
 }
 
@@ -197,12 +198,11 @@ export function createServerApp(options: ServerAppOptions) {
 
       const now = Date.now();
       const redisLock = await pubsub.acquireLock('lock:sim:demo', LOCK_TTL_MS);
-      const acquired =
-        redisLock !== null
-          ? redisLock
-          : await store.tryAcquireMatchTickLock('demo', now, LOCK_TTL_MS);
+      if (redisLock === false) return false;
+      // Always enforce the atomic DB tick guard too, preventing duplicate ticks if one node loses Redis briefly
+      const dbLock = await store.tryAcquireMatchTickLock('demo', now, LOCK_TTL_MS);
+      if (!dbLock) return false;
 
-      if (!acquired) return false;
       await emitBall('demo');
       return true;
     } catch (err) {
@@ -914,6 +914,11 @@ export function createServerApp(options: ServerAppOptions) {
     for (const client of room) {
       if (client.replaying) {
         client.buffer.push(payload);
+      } else if (payload.type === 'ball') {
+        const seq = Number(payload.seq);
+        if (seq <= client.lastSentSeq) continue;
+        client.lastSentSeq = seq;
+        safeSend(client.ws, payload);
       } else {
         safeSend(client.ws, payload);
       }
@@ -932,6 +937,7 @@ export function createServerApp(options: ServerAppOptions) {
       matchId,
       replaying: true,
       buffer: [],
+      lastSentSeq: since ?? 0,
       closed: false,
     };
 
@@ -950,7 +956,6 @@ export function createServerApp(options: ServerAppOptions) {
       room.delete(client);
     });
 
-    let lastReplayedSeq = since ?? 0;
     try {
       if (hasSince && since !== null) {
         const missedRows = await store.getBallsSince(matchId, since);
@@ -958,8 +963,9 @@ export function createServerApp(options: ServerAppOptions) {
 
         for (const row of missedRows) {
           const formatted = formatBallRow(row)!;
+          if (formatted.seq <= client.lastSentSeq) continue;
+          client.lastSentSeq = formatted.seq;
           safeSend(ws, formatted);
-          lastReplayedSeq = formatted.seq;
         }
       }
     } catch (err) {
@@ -969,13 +975,12 @@ export function createServerApp(options: ServerAppOptions) {
     if (client.closed) return;
 
     for (const payload of client.buffer) {
-      if (payload.type === 'ball' && Number(payload.seq) <= lastReplayedSeq) {
-        continue;
+      if (payload.type === 'ball') {
+        const seq = Number(payload.seq);
+        if (seq <= client.lastSentSeq) continue;
+        client.lastSentSeq = seq;
       }
       safeSend(ws, payload);
-      if (payload.type === 'ball') {
-        lastReplayedSeq = Number(payload.seq);
-      }
     }
     client.buffer = [];
     client.replaying = false;
